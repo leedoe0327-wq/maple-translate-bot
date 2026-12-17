@@ -1,0 +1,48 @@
+name: 메이플 공지 번역
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # 5분마다 (GitHub 사정에 따라 몇 분 늦어질 수 있음)
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "최근 공지 1개를 테스트로 번역해서 올릴까요? (yes / no)"
+        default: "no"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maple-translate
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 준비
+        run: pip install requests
+
+      - name: 새 공지 번역해서 올리기
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          TEST_MODE: ${{ github.event.inputs.test }}
+        run: python bot.py
+
+      - name: 처리한 위치 저장
+        if: always()
+        run: |
+          git config user.name "maple-bot"
+          git config user.email "maple-bot@users.noreply.github.com"
+          # 한 달에 한 번 기록을 남겨서, 공지가 오래 없어도 GitHub가 자동 실행을 멈추지 않게 함
+          mkdir -p state
+          date -u +%Y-%m > state/keepalive.txt
+          git add state
+          git diff --cached --quiet || (git commit -m "상태 저장" && git push)
