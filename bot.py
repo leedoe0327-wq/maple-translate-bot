@@ -1,7 +1,7 @@
 """
 메이플 공식 공지 번역 봇 (ALL 게임 정보 공유방)
 
-하는 일 (GitHub Actions가 5분마다 한 번씩 실행)
+하는 일 (GitHub Actions에서 몇 시간씩 켜진 채로 20초마다 확인)
   1) 「…-원본」 채널(공식 서버를 팔로우해서 글이 들어오는 곳)에 새 글이 있는지 확인
   2) 새 글을 한국어로 번역 (무료 구글 번역)
   3) 「…-번역」 채널에 알림 + 번역문 + 원본을 올림
@@ -434,6 +434,21 @@ def relay(msg, feed, ids):
                 ORIGINAL_COLOR, url=jump)
 
 
+_CHECKED_DST = set()
+
+
+def last_posted_source_id(ids):
+    """번역 채널 최근 글의 「원본」 링크에서 마지막으로 처리한 원본 글 번호를 찾음."""
+    pat = re.compile(rf"/channels/{ids['guild']}/{ids['src']}/(\d+)")
+    best = None
+    for m in api("GET", f"/channels/{ids['dst']}/messages", params={"limit": 50}) or []:
+        for e in m.get("embeds", []):
+            hit = pat.search(e.get("url", "") or "")
+            if hit and (best is None or int(hit.group(1)) > int(best)):
+                best = hit.group(1)
+    return best
+
+
 def process_feed(feed, ids, test_mode):
     state = f"last_id_{feed['key']}.txt"
 
@@ -449,6 +464,13 @@ def process_feed(feed, ids, test_mode):
         return
 
     last_id = load_state(state)
+    if feed["key"] not in _CHECKED_DST:
+        # 실행이 중간에 끊겨 저장이 안 됐어도, 번역 채널에 이미 올린 글은 다시 올리지 않음
+        _CHECKED_DST.add(feed["key"])
+        posted = last_posted_source_id(ids)
+        if posted and (not last_id or int(posted) > int(last_id)):
+            last_id = posted
+            save_state(state, posted)
     if not last_id:
         latest = api("GET", f"/channels/{ids['src']}/messages", params={"limit": 1})
         save_state(state, latest[0]["id"] if latest else "0")
@@ -461,7 +483,8 @@ def process_feed(feed, ids, test_mode):
         relay(msg, feed, ids)
         save_state(state, msg["id"])
         time.sleep(1)
-    print(f"[{feed['key']}] 새 공지 {len(new)}개 처리")
+    if new:
+        print(f"[{feed['key']}] 새 공지 {len(new)}개 처리")
 
 
 # ---------------------------------------------------------------- 알림 신청 (🔔 반응 → 역할)
@@ -542,9 +565,7 @@ def sync_signup(feed, ids):
     print(f"[{feed['key']}] 알림 신청자 {len(wanted)}명 (추가 {len(wanted - have)}, 해제 {len(have - wanted)})")
 
 
-def main():
-    test_mode = os.environ.get("TEST_MODE", "").strip().lower() in ("yes", "y", "true", "1")
-    layout = load_guild_layout()
+def run_once(layout, test_mode, do_signup):
     problems = []
     for feed in FEEDS:
         ids = resolve_feed(feed, layout)
@@ -555,12 +576,50 @@ def main():
             process_feed(feed, ids, test_mode)
         except Exception as e:
             problems.append(f"[{feed['key']}] 공지 처리 실패: {e}")
+        if do_signup:
+            try:
+                sync_signup(feed, ids)
+            except Exception as e:
+                problems.append(f"[{feed['key']}] 알림 신청 처리 실패: {e}")
+    return problems
+
+
+def main():
+    test_mode = os.environ.get("TEST_MODE", "").strip().lower() in ("yes", "y", "true", "1")
+    try:
+        loop_minutes = float(os.environ.get("LOOP_MINUTES", "0") or 0)
+    except ValueError:
+        loop_minutes = 0
+    poll = int(os.environ.get("POLL_SECONDS", "20") or 20)
+
+    if test_mode or loop_minutes <= 0:  # 한 번만 확인
+        problems = run_once(load_guild_layout(), test_mode, True)
+        if problems:
+            print("\n".join(problems))
+            sys.exit(1)
+        return
+
+    # 켜진 채로 poll 초마다 확인 → 원본이 들어오면 거의 바로 번역 공지
+    deadline = time.time() + loop_minutes * 60
+    layout, layout_at, signup_at, problems = None, 0.0, 0.0, []
+    print(f"{loop_minutes:g}분 동안 {poll}초마다 확인합니다")
+    while time.time() < deadline:
+        started = time.time()
         try:
-            sync_signup(feed, ids)
-        except Exception as e:
-            problems.append(f"[{feed['key']}] 알림 신청 처리 실패: {e}")
+            if layout is None or started - layout_at > 600:  # 채널 목록은 10분마다 새로
+                layout, layout_at = load_guild_layout(), started
+            do_signup = started - signup_at > 120  # 🔔 신청 반영은 2분마다
+            if do_signup:
+                signup_at = started
+            problems = run_once(layout, False, do_signup)
+            if problems:
+                print(time.strftime("%H:%M:%S"), "\n".join(problems))
+        except Exception as e:  # 잠깐 끊겨도 멈추지 않고 다음 차례에 다시 시도
+            problems = [f"확인 중 오류: {e}"]
+            print(time.strftime("%H:%M:%S"), problems[0])
+            layout = None
+        time.sleep(max(1.0, poll - (time.time() - started)))
     if problems:
-        print("\n".join(problems))
         sys.exit(1)
 
 
