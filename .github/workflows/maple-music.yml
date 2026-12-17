@@ -1,0 +1,41 @@
+name: 메이플 음악봇
+
+on:
+  schedule:
+    # 30분마다 다음 실행을 예약 → 앞 실행이 끝나면 바로 이어서 켜짐 (항상 1개가 켜져 있음)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "이번에 켜져 있을 시간(분)"
+        default: "340"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maple-music
+  cancel-in-progress: false
+
+jobs:
+  music:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 준비 (ffmpeg, 음성 라이브러리)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libopus0
+          pip install -q "discord.py[voice]>=2.4" PyNaCl "yt-dlp[default]"
+
+      - name: 음악봇 실행
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          RUN_MINUTES: ${{ github.event.inputs.minutes || '340' }}
+        run: python -u music.py
