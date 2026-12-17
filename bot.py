@@ -565,6 +565,39 @@ def sync_signup(feed, ids):
     print(f"[{feed['key']}] 알림 신청자 {len(wanted)}명 (추가 {len(wanted - have)}, 해제 {len(have - wanted)})")
 
 
+# ── 🎶노래신청 사용법: 항상 채팅 맨 아래에 보이게 (스티키) ──
+STICKY_CHANNEL = os.environ.get("STICKY_CHANNEL", "1583083667683680337")
+STICKY_MARK = "📌 **노래 듣는 법 (초간단)**"
+STICKY_TEXT = (
+    STICKY_MARK + "\n"
+    "1️⃣ 🔊음악듣기 방에 들어가기\n"
+    "2️⃣ 여기에 `!!p 노래제목` 치기 → 유튜브에서 찾아서 틀어줘요 (예: `!!p 양아지 니아`)\n"
+    "3️⃣ 지금 노래 끄고 다음 곡 바로: `!!fi`\n"
+    "🔁 반복 켜기/끄기: `!!repeat on` / `!!repeat off`"
+)
+_sticky = {"me": None, "id": None}
+
+
+def keep_sticky():
+    if not STICKY_CHANNEL:
+        return
+    if _sticky["me"] is None:
+        _sticky["me"] = api("GET", "/users/@me")["id"]
+    msgs = api("GET", f"/channels/{STICKY_CHANNEL}/messages", params={"limit": 50}) or []
+    mine = [m for m in msgs if m["author"]["id"] == _sticky["me"]
+            and m.get("content", "").startswith(STICKY_MARK)]
+    if msgs and mine and msgs[0]["id"] == mine[0]["id"] and len(mine) == 1:
+        _sticky["id"] = mine[0]["id"]
+        return  # 이미 맨 아래에 있음
+    for m in mine:  # 위로 밀려난 사용법은 지우고
+        api("DELETE", f"/channels/{STICKY_CHANNEL}/messages/{m['id']}")
+        time.sleep(0.5)
+    new = api("POST", f"/channels/{STICKY_CHANNEL}/messages",
+              json={"content": STICKY_TEXT, "flags": 4096,  # 알림 없이
+                    "allowed_mentions": {"parse": []}})
+    _sticky["id"] = new["id"]
+
+
 def run_once(layout, test_mode, do_signup):
     problems = []
     for feed in FEEDS:
@@ -612,6 +645,10 @@ def main():
             if do_signup:
                 signup_at = started
             problems = run_once(layout, False, do_signup)
+            try:
+                keep_sticky()
+            except Exception as e:
+                problems.append(f"노래신청 사용법 고정 실패: {e}")
             if problems:
                 print(time.strftime("%H:%M:%S"), "\n".join(problems))
         except Exception as e:  # 잠깐 끊겨도 멈추지 않고 다음 차례에 다시 시도
