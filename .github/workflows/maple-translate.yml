@@ -2,7 +2,8 @@ name: 메이플 공지 번역
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # 5분마다 (GitHub 사정에 따라 몇 분 늦어질 수 있음)
+    # 30분마다 다음 실행을 예약 → 앞 실행이 끝나면 바로 이어서 켜짐 (항상 1개가 켜져 있음)
+    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       test:
@@ -19,7 +20,7 @@ concurrency:
 jobs:
   relay:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -30,10 +31,12 @@ jobs:
       - name: 준비
         run: pip install requests
 
-      - name: 새 공지 번역해서 올리기
+      - name: 새 공지 번역해서 올리기 (켜진 채로 20초마다 확인)
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           TEST_MODE: ${{ github.event.inputs.test }}
+          LOOP_MINUTES: ${{ github.event.inputs.test == 'yes' && '0' || '330' }}
+          POLL_SECONDS: "20"
         run: python bot.py
 
       - name: 처리한 위치 저장
@@ -45,4 +48,4 @@ jobs:
           mkdir -p state
           date -u +%Y-%m > state/keepalive.txt
           git add state
-          git diff --cached --quiet || (git commit -m "상태 저장" && git push)
+          git diff --cached --quiet || (git commit -m "상태 저장" && git pull --rebase -q && git push)
