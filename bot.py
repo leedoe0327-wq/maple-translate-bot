@@ -7,6 +7,7 @@
   3) 「…-번역」 채널에 알림 + 번역문 + 원본을 올림
        - 글로벌 메이플: @everyone
        - 클래식 월드: 「🔔클래식알림」 역할을 신청한 사람만
+  · 점검·이벤트·캐시샵 시간은 모두 한국시간으로 바꿔서 번역문 맨 위에 요약
   4) 클래식 번역 채널의 알림 신청 메시지에 🔔 를 누른 사람에게 역할을 주고, 뺀 사람은 역할을 뺌
 
 필요한 값
@@ -19,6 +20,8 @@ import re
 import sys
 import time
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -164,6 +167,113 @@ def _single_images(msg):
     return unique
 
 
+# ---------------------------------------------------------------- 한국시간 변환
+KST = ZoneInfo("Asia/Seoul")
+_WEEK = "월화수목금토일"
+_TZ = {
+    "PST": "America/Los_Angeles", "PDT": "America/Los_Angeles", "PT": "America/Los_Angeles",
+    "EST": "America/New_York", "EDT": "America/New_York", "ET": "America/New_York",
+    "UTC": "UTC", "GMT": "UTC",
+}
+_MONTHS = {m: i + 1 for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+_TIME = r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?"
+_PLAIN_TIME = re.compile(
+    r"(?:" + _TIME + r"\s*(?:-|–|—|to|~)\s*)?" + _TIME
+    + r"\s*\(?\s*(PST|PDT|PT|EST|EDT|ET|UTC|GMT)\b",
+    re.IGNORECASE,
+)
+_DATE = re.compile(
+    r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?",
+    re.IGNORECASE,
+)
+
+
+def kst_text(dt):
+    """datetime → '12월 17일(목) 오후 10:00' (한국시간)."""
+    k = dt.astimezone(KST)
+    ampm = "오전" if k.hour < 12 else "오후"
+    h = k.hour % 12 or 12
+    return f"{k.month}월 {k.day}일({_WEEK[k.weekday()]}) {ampm} {h}:{k.minute:02d}"
+
+
+def _to24(h, mi, ap):
+    if not ap:  # 24시간제 (17:00 UTC)
+        return int(h) % 24, int(mi or 0)
+    h = int(h) % 12
+    if ap.lower().startswith("p"):
+        h += 12
+    return h, int(mi or 0)
+
+
+def _mkdate(m, year):
+    try:
+        return datetime(int(m.group(3)) if m.group(3) else year,
+                        _MONTHS[m.group(1).lower()[:3]], int(m.group(2)))
+    except ValueError:
+        return None
+
+
+def _find_date(before, tz):
+    """시간 앞쪽 글에서 가장 가까운 날짜를 찾음.
+    'Dec 18 - Dec 31, 2026' 같은 기간이면 (시작날짜, 끝날짜)."""
+    window = before[-200:]
+    found = list(_DATE.finditer(window))
+    if not found:
+        return None, None
+    last = found[-1]
+    year = int(last.group(3)) if last.group(3) else datetime.now(tz).year
+    end = _mkdate(last, year)
+    if len(found) >= 2 and re.fullmatch(r"\s*(-|–|—|to|~|through)\s*",
+                                        window[found[-2].end():last.start()], re.I):
+        return _mkdate(found[-2], year), end
+    return end, end
+
+
+def plain_time_notes(text):
+    """영어 본문 속 'PST' 같은 시간 표기를 찾아 한국시간 설명으로 바꿔 줌.
+    돌려주는 값: [(시작, 끝, 원래글+한국시간 설명, 요약용 한국시간)]"""
+    out = []
+    for m in _PLAIN_TIME.finditer(text):
+        if not m.group(5) and not m.group(6):
+            continue  # 'December 17 PST' 처럼 시각이 아닌 숫자는 건너뜀
+        if m.group(1) and not m.group(2) and not m.group(3):
+            continue
+        tz = ZoneInfo(_TZ[m.group(7).upper()])
+        date, end_date = _find_date(text[: m.start()], tz)
+        today = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        times = []
+        if m.group(1):
+            times.append(_to24(m.group(1), m.group(2), m.group(3)))
+        times.append(_to24(m.group(4), m.group(5), m.group(6)))
+        if len(times) == 2:
+            bases = [date or today, end_date or date or today]
+        else:
+            bases = [end_date or today]
+        dts = [b.replace(hour=h, minute=mi, tzinfo=tz) for b, (h, mi) in zip(bases, times)]
+        if len(dts) == 2 and dts[1] <= dts[0]:
+            dts[1] += timedelta(days=1)
+        if date:
+            ko = " ~ ".join(kst_text(d) for d in dts)
+        else:  # 날짜가 없으면 시각만, 날짜가 바뀌면 표시
+            parts = []
+            for d in dts:
+                k = d.astimezone(KST)
+                shift = (k.date() - d.date()).days
+                ampm = "오전" if k.hour < 12 else "오후"
+                parts.append(f"{ampm} {k.hour % 12 or 12}:{k.minute:02d}"
+                             + (" (한국은 다음날)" if shift > 0 else ""))
+            ko = " ~ ".join(parts)
+        out.append((m.start(), m.end(), f"{m.group(0)} (🇰🇷 한국시간 {ko})", ko))
+    return out
+
+
+def discord_ts_kst(token):
+    """'<t:1797...:F>' → '12월 17일(목) 오후 10:00'"""
+    m = re.match(r"<t:(\d+)", token)
+    return kst_text(datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc)) if m else None
+
+
 # ---------------------------------------------------------------- 번역 (무료)
 _PROTECT = re.compile(
     r"(<t:\d+(?::[a-zA-Z])?>"
@@ -211,9 +321,27 @@ def _chunks(text, size):
 
 
 def translate_ko(text):
+    """번역문 + 한국시간 요약 줄. 디스코드 시간 표시(<t:…>)와
+    'PST' 같은 시간 표기는 모두 한국시간 글자로 바꿔서 넣음."""
     if not text.strip():
         return ""
+    # 1) 'PST' 같은 글자 시간 → 원문 + 한국시간 설명 (번역기가 못 건드리게 보호)
+    notes = plain_time_notes(text)
+    for idx in range(len(notes) - 1, -1, -1):
+        start, end = notes[idx][0], notes[idx][1]
+        text = text[:start] + f"@@KST{idx}@@" + text[end:]
+    pre_saved = [n[2] for n in notes]
+    kst_summary = [n[3] for n in notes]
     protected, saved = _protect(text)
+    for i, rep in enumerate(pre_saved):
+        protected = protected.replace(f"@@KST{i}@@", f" QZX{len(saved)}QZX ")
+        saved.append(rep)
+    # 2) 디스코드 시간 표시 → 한국시간 글자
+    for i, tok in enumerate(saved):
+        ko = discord_ts_kst(tok) if tok.startswith("<t:") else None
+        if ko:
+            saved[i] = f"**{ko}** (한국시간)"
+            kst_summary.append(ko)
     pieces = []
     for chunk in _chunks(protected, 1800):
         r = requests.get(
@@ -225,7 +353,11 @@ def translate_ko(text):
         data = r.json()
         pieces.append("".join(seg[0] for seg in data[0] if seg and seg[0]))
         time.sleep(0.3)
-    return _restore("\n".join(pieces), saved)
+    body = _restore("\n".join(pieces), saved)
+    if kst_summary:
+        uniq = list(dict.fromkeys(kst_summary))
+        body = "🕐 **한국시간 기준: " + " / ".join(uniq) + "**\n\n" + body
+    return body
 
 
 # ---------------------------------------------------------------- 서버 정보 찾기
