@@ -422,6 +422,9 @@ def relay(msg, feed, ids):
     jump = f"https://discord.com/channels/{ids['guild']}/{ids['src']}/{msg['id']}"
     try:
         translated = translate_ko(original) if original else ""
+        # 공식 서버 전용 역할(@News 등)은 우리 서버에선 「알 수 없는 역할」로 보여서 지움
+        translated = re.sub(r"[ \t]*<@&\d+>", "", translated)
+        translated = re.sub(r"\n{3,}", "\n\n", translated).strip()
     except Exception as e:
         translated = f"(번역 서비스 오류로 이번 글은 번역하지 못했어요: {e})"
 
