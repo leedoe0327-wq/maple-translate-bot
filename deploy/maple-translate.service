@@ -1,0 +1,23 @@
+# 메이플 공지 번역 봇 - Oracle Cloud VM 상시 실행용 systemd 유닛
+# __APP_DIR__ / __RUN_USER__ 는 deploy/setup.sh 가 실제 값으로 바꿔서 설치함
+[Unit]
+Description=Maple notice translate bot (ALL 게임 정보 공유방)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=__RUN_USER__
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP_DIR__/.venv/bin/python __APP_DIR__/bot.py
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
