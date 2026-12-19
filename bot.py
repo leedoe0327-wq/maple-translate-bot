@@ -1,7 +1,7 @@
 """
 메이플 공식 공지 번역 봇 (ALL 게임 정보 공유방)
 
-하는 일 (GitHub Actions에서 몇 시간씩 켜진 채로 20초마다 확인)
+하는 일 (Oracle VM 상시 데몬 또는 GitHub Actions에서 20초마다 확인)
   1) 「…-원본」 채널(공식 서버를 팔로우해서 글이 들어오는 곳)에 새 글이 있는지 확인
   2) 새 글을 한국어로 번역 (무료 구글 번역)
   3) 「…-번역」 채널에 알림 + 번역문 + 원본을 올림
@@ -13,10 +13,15 @@
 필요한 값
   DISCORD_TOKEN  (GitHub Secrets)  디스코드 봇 토큰
   TEST_MODE      "yes" 이면 각 원본 채널의 가장 최근 글 1개를 테스트로 번역해서 올림
+  LOOP_MINUTES   0보다 크면 그 시간(분) 동안 켜진 채로 확인 (GitHub Actions용)
+  DAEMON         "1" 이면 끝없이 켜진 채로 확인 (Oracle VM systemd용, SIGTERM/SIGINT로 안전 종료)
+  POLL_SECONDS   확인 간격(초), 기본 20
+  STICKY_CHANNEL 노래신청 사용법을 맨 아래에 유지할 채널 ID ("" 또는 off 면 끔)
 """
 
 import os
 import re
+import signal
 import sys
 import time
 import urllib.parse
@@ -566,7 +571,9 @@ def sync_signup(feed, ids):
 
 
 # ── 🎶노래신청 사용법: 항상 채팅 맨 아래에 보이게 (스티키) ──
-STICKY_CHANNEL = os.environ.get("STICKY_CHANNEL", "1583083667683680337")
+STICKY_CHANNEL = os.environ.get("STICKY_CHANNEL", "1583096256631152712").strip()
+if STICKY_CHANNEL.lower() in ("0", "off", "no", "false", "none"):
+    STICKY_CHANNEL = ""
 STICKY_MARK = "📌 **노래 듣는 법 (초간단)**"
 STICKY_TEXT = (
     STICKY_MARK + "\n"
@@ -617,26 +624,38 @@ def run_once(layout, test_mode, do_signup):
     return problems
 
 
-def main():
-    test_mode = os.environ.get("TEST_MODE", "").strip().lower() in ("yes", "y", "true", "1")
-    try:
-        loop_minutes = float(os.environ.get("LOOP_MINUTES", "0") or 0)
-    except ValueError:
-        loop_minutes = 0
-    poll = int(os.environ.get("POLL_SECONDS", "20") or 20)
+# ---------------------------------------------------------------- 켜진 채로 돌리기
+_stop = {"flag": False}
 
-    if test_mode or loop_minutes <= 0:  # 한 번만 확인
-        problems = run_once(load_guild_layout(), test_mode, True)
-        if problems:
-            print("\n".join(problems))
-            sys.exit(1)
-        return
 
-    # 켜진 채로 poll 초마다 확인 → 원본이 들어오면 거의 바로 번역 공지
-    deadline = time.time() + loop_minutes * 60
+def _on_signal(signum, _frame):
+    if not _stop["flag"]:
+        print(f"[{time.strftime('%H:%M:%S')}] 종료 신호({signal.Signals(signum).name}) 받음 → 이번 차례 끝나면 멈춤")
+    _stop["flag"] = True
+
+
+def _nap(seconds):
+    """seconds 동안 쉬되, 종료 신호가 오면 바로 깸."""
+    end = time.time() + seconds
+    while not _stop["flag"] and time.time() < end:
+        time.sleep(min(1.0, max(0.0, end - time.time())))
+
+
+def _backoff(fails, base):
+    """실패가 이어질수록 기다리는 시간을 늘림 (최대 60초)."""
+    return min(60.0, base * (2 ** max(0, fails - 1))) if fails else 0.0
+
+
+def _log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def run_loop(poll, deadline=None):
+    """poll 초마다 확인. deadline=None 이면 종료 신호가 올 때까지 계속.
+    마지막 차례의 문제 목록을 돌려줌 (사용법 고정 오류는 포함하지 않음)."""
     layout, layout_at, signup_at, problems = None, 0.0, 0.0, []
-    print(f"{loop_minutes:g}분 동안 {poll}초마다 확인합니다")
-    while time.time() < deadline:
+    fails, sticky_fails, sticky_next = 0, 0, 0.0
+    while not _stop["flag"] and (deadline is None or time.time() < deadline):
         started = time.time()
         try:
             if layout is None or started - layout_at > 600:  # 채널 목록은 10분마다 새로
@@ -645,17 +664,63 @@ def main():
             if do_signup:
                 signup_at = started
             problems = run_once(layout, False, do_signup)
+            if problems:
+                fails += 1
+                _log("\n".join(problems))
+            else:
+                fails = 0
+        except Exception as e:  # 잠깐 끊겨도 멈추지 않고 다음 차례에 다시 시도
+            fails += 1
+            problems = [f"확인 중 오류: {e}"]
+            _log(problems[0])
+            layout = None
+
+        # 노래신청 사용법 고정: 실패해도 공지 번역에는 영향 없음 (따로 쉬었다가 다시 시도)
+        if STICKY_CHANNEL and not _stop["flag"] and time.time() >= sticky_next:
             try:
                 keep_sticky()
+                sticky_fails = 0
             except Exception as e:
-                problems.append(f"노래신청 사용법 고정 실패: {e}")
-            if problems:
-                print(time.strftime("%H:%M:%S"), "\n".join(problems))
-        except Exception as e:  # 잠깐 끊겨도 멈추지 않고 다음 차례에 다시 시도
-            problems = [f"확인 중 오류: {e}"]
-            print(time.strftime("%H:%M:%S"), problems[0])
-            layout = None
-        time.sleep(max(1.0, poll - (time.time() - started)))
+                sticky_fails += 1
+                wait = _backoff(sticky_fails, 5)
+                sticky_next = time.time() + wait
+                _log(f"노래신청 사용법 고정 실패 ({sticky_fails}번째, {wait:.0f}초 뒤 다시): {e}")
+
+        wait = max(1.0, poll - (time.time() - started))
+        if fails:
+            wait = max(wait, _backoff(fails, 5))
+        _nap(wait)
+    return problems
+
+
+def main():
+    test_mode = os.environ.get("TEST_MODE", "").strip().lower() in ("yes", "y", "true", "1")
+    daemon = os.environ.get("DAEMON", "").strip().lower() in ("1", "yes", "y", "true")
+    try:
+        loop_minutes = float(os.environ.get("LOOP_MINUTES", "0") or 0)
+    except ValueError:
+        loop_minutes = 0
+    poll = int(os.environ.get("POLL_SECONDS", "20") or 20)
+
+    if test_mode or (loop_minutes <= 0 and not daemon):  # 한 번만 확인
+        problems = run_once(load_guild_layout(), test_mode, True)
+        if problems:
+            print("\n".join(problems))
+            sys.exit(1)
+        return
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    if daemon:  # Oracle VM 상시 실행: 끝없이 돌고, 오류는 로그만 남김
+        _log(f"상시 모드 시작: {poll}초마다 확인 (사용법 고정 채널: {STICKY_CHANNEL or '끔'})")
+        run_loop(poll, None)
+        _log("상시 모드 종료")
+        return
+
+    # GitHub Actions: 정해진 시간 동안 켜진 채로 poll 초마다 확인
+    print(f"{loop_minutes:g}분 동안 {poll}초마다 확인합니다", flush=True)
+    problems = run_loop(poll, time.time() + loop_minutes * 60)
     if problems:
         sys.exit(1)
 
