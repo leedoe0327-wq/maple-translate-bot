@@ -4,6 +4,9 @@ on:
   schedule:
     # 30분마다 다음 실행을 예약 → 앞 실행이 끝나면 바로 이어서 켜짐 (항상 1개가 켜져 있음)
     - cron: "*/30 * * * *"
+  push:  # 코드를 고치면 바로 새 코드로 다시 켜짐
+    branches: [main]
+    paths: [bot.py, requirements.txt, .github/workflows/maple-translate.yml]
   workflow_dispatch:
     inputs:
       test:
@@ -15,21 +18,23 @@ permissions:
 
 concurrency:
   group: maple-translate
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   relay:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: main  # 줄 서 있던 실행도 항상 최신 코드·최신 저장 위치로 시작
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: 준비
-        run: pip install requests
+        run: pip install -r requirements.txt
 
       - name: 새 공지 번역해서 올리기 (켜진 채로 20초마다 확인)
         env:
@@ -37,7 +42,7 @@ jobs:
           TEST_MODE: ${{ github.event.inputs.test }}
           LOOP_MINUTES: ${{ github.event.inputs.test == 'yes' && '0' || '330' }}
           POLL_SECONDS: "20"
-        run: python bot.py
+        run: exec python -u bot.py
 
       - name: 처리한 위치 저장
         if: always()
@@ -47,5 +52,13 @@ jobs:
           # 한 달에 한 번 기록을 남겨서, 공지가 오래 없어도 GitHub가 자동 실행을 멈추지 않게 함
           mkdir -p state
           date -u +%Y-%m > state/keepalive.txt
-          git add state
-          git diff --cached --quiet || (git commit -m "상태 저장" && git pull --rebase -q && git push)
+          cp -r state /tmp/state_new
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main && git reset -q --hard origin/main  # 최신 기록 위에 내 위치만 덮어씀 (충돌 없음)
+            mkdir -p state && cp -r /tmp/state_new/. state/
+            git add state
+            git diff --cached --quiet && exit 0
+            git commit -q -m "상태 저장" && git push -q origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1

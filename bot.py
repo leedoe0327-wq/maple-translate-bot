@@ -19,12 +19,14 @@
   STICKY_CHANNEL 노래신청 사용법을 맨 아래에 유지할 채널 ID ("" 또는 off 면 끔)
 """
 
+import html
 import os
 import re
 import signal
 import sys
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -72,24 +74,42 @@ def _headers():
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, msg, status=None):
+        super().__init__(msg)
+        self.status = status
 
 
 def api(method, path, **kwargs):
-    for _ in range(6):
-        r = requests.request(method, API + path, headers=_headers(), timeout=30, **kwargs)
+    if method == "POST" and path.endswith("/messages") and "json" in kwargs:
+        # 응답만 끊긴 경우 다시 보내도 디스코드가 같은 글을 두 번 올리지 않음
+        kwargs["json"] = {**kwargs["json"], "nonce": uuid.uuid4().hex[:24], "enforce_nonce": True}
+    error = None
+    for attempt in range(6):
+        try:
+            r = requests.request(method, API + path, headers=_headers(), timeout=30, **kwargs)
+        except requests.RequestException as e:
+            error = ApiError(f"디스코드 연결 오류 ({method} {path}): {type(e).__name__}")
+            if attempt >= 3:
+                break
+            time.sleep(2 ** attempt)
+            continue
         if r.status_code == 429:
             wait = 1.0
             try:
                 wait = float(r.json().get("retry_after", 1.0))
             except Exception:
                 pass
+            error = ApiError("디스코드 요청 제한에 계속 걸렸어요.", 429)
             time.sleep(wait + 0.5)
             continue
+        if r.status_code >= 500 and attempt < 3:
+            error = ApiError(f"디스코드 서버 오류 {r.status_code} ({method} {path})", r.status_code)
+            time.sleep(2 ** attempt)
+            continue
         if r.status_code >= 400:
-            raise ApiError(f"디스코드 API 오류 {r.status_code} ({method} {path}): {r.text[:300]}")
+            raise ApiError(f"디스코드 API 오류 {r.status_code} ({method} {path}): {r.text[:300]}", r.status_code)
         return r.json() if r.text else None
-    raise ApiError("디스코드 요청 제한에 계속 걸렸어요.")
+    raise error
 
 
 # ---------------------------------------------------------------- 저장 상태
@@ -136,11 +156,18 @@ def message_images(msg):
     return unique
 
 
+def _is_preview(emb, msg):
+    """본문 속 링크에 디스코드가 자동으로 붙인 미리보기 카드인지."""
+    return bool(msg.get("content")) and emb.get("type") in ("link", "article", "video", "gifv", "image")
+
+
 def _single_text(msg):
     parts = []
     if msg.get("content"):
         parts.append(msg["content"])
     for emb in msg.get("embeds", []):
+        if _is_preview(emb, msg):
+            continue
         if emb.get("title"):
             parts.append(f"**{emb['title']}**")
         if emb.get("description"):
@@ -160,6 +187,8 @@ def _single_images(msg):
         ):
             urls.append(att["url"])
     for emb in msg.get("embeds", []):
+        if _is_preview(emb, msg) and emb.get("type") != "image":
+            continue
         for key in ("image", "thumbnail"):
             url = (emb.get(key) or {}).get("url")
             if url:
@@ -177,133 +206,226 @@ KST = ZoneInfo("Asia/Seoul")
 _WEEK = "월화수목금토일"
 _TZ = {
     "PST": "America/Los_Angeles", "PDT": "America/Los_Angeles", "PT": "America/Los_Angeles",
+    "PACIFIC": "America/Los_Angeles",
     "EST": "America/New_York", "EDT": "America/New_York", "ET": "America/New_York",
+    "CET": "Europe/Paris", "CEST": "Europe/Paris", "AEDT": "Australia/Sydney", "AEST": "Australia/Sydney",
     "UTC": "UTC", "GMT": "UTC",
 }
 _MONTHS = {m: i + 1 for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
-_TIME = r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?"
-_PLAIN_TIME = re.compile(
-    r"(?:" + _TIME + r"\s*(?:-|–|—|to|~)\s*)?" + _TIME
-    + r"\s*\(?\s*(PST|PDT|PT|EST|EDT|ET|UTC|GMT)\b",
-    re.IGNORECASE,
-)
-_DATE = re.compile(
-    r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?",
-    re.IGNORECASE,
-)
+_MON = (r"(?:january|february|march|april|may|june|july|august|september|october|november|december"
+        r"|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)\b\.?")
+_S = r"[ \t]*"
+_D = (r"(?:(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?,?[ \t]+)?"
+      + _MON + r"[ \t]+\d{1,2}(?:st|nd|rd|th)?(?!\d|:)(?:,?[ \t]*20\d\d)?")
+_T = r"(?:\d{1,2}:\d{2}" + _S + r"(?:[ap]\.?m\b\.?)?|\d{1,2}" + _S + r"[ap]\.?m\b\.?)"
+_Z = (r"\(?" + _S + r"(?:PST|PDT|PT|Pacific(?:[ \t]+Time)?|EST|EDT|ET|CEST|CET|AEDT|AEST|UTC|GMT)\b"
+      r"(?:" + _S + r"[-+]" + _S + r"\d{1,2}(?!\d|:))?(?:" + _S + r"\(" + _S
+      + r"(?:UTC|GMT)" + _S + r"[-+]?" + _S + r"\d{1,2}" + _S + r"\))?" + _S + r"\)?")
+_DASH = _S + r"(?:-|–|—|~|to|until|through)" + _S
+_GAP = _S + r"(?:,|at|@|from)?" + _S
+_TIME_EXPR = re.compile(
+    r"(?<![\w:])(?:"
+    # 'PST (UTC -8): 5:00 AM - 10:00 AM' 처럼 시간대가 앞에 오는 표기
+    rf"(?P<z0>{_Z}){_S}:{_S}(?:(?P<d0>{_D}){_GAP})?(?P<t0>{_T})(?:{_DASH}(?:(?P<e0>{_D}){_GAP})?(?P<u0>{_T}))?(?!{_S}(?:PST|PDT|PT|EST|EDT|ET|UTC|GMT)\b)"
+    # 'December 8, 4:00 PM PT – December 23, 12:00 PM PT', '5:00 - 10:00 AM PST'
+    rf"|(?:(?P<d1>{_D}){_GAP})?(?P<t1>{_T}|\d{{1,2}}(?={_DASH}\d{{1,2}}(?::\d\d)?{_S}[ap]\.?m))(?:{_S}(?P<z1>{_Z}))?"
+    rf"{_DASH}(?:(?P<e1>{_D}){_GAP})?(?P<u1>{_T}){_S}(?P<y1>{_Z})(?:{_S}(?:on|,){_S}(?P<f1>{_D}))?"
+    # 'December 17 at 5:00 AM PST', '12:00 PM PST on December 23'
+    rf"|(?:(?P<d2>{_D}){_GAP})?(?P<t2>{_T}){_S}(?P<z2>{_Z})(?:{_S}(?:on|,){_S}(?P<f2>{_D}))?"
+    r")", re.IGNORECASE)
+_RANGE_HEAD = re.compile(rf"({_D}){_DASH}$", re.IGNORECASE)
+_DATE = re.compile(rf"(?P<m>{_MON})[ \t]+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?!\d|:)(?:,?[ \t]*(?P<y>20\d\d))?",
+                   re.IGNORECASE)
 
 
-def kst_text(dt):
+def kst_text(dt, with_date=True):
     """datetime → '12월 17일(목) 오후 10:00' (한국시간)."""
     k = dt.astimezone(KST)
-    ampm = "오전" if k.hour < 12 else "오후"
-    h = k.hour % 12 or 12
-    return f"{k.month}월 {k.day}일({_WEEK[k.weekday()]}) {ampm} {h}:{k.minute:02d}"
+    t = f"{'오전' if k.hour < 12 else '오후'} {k.hour % 12 or 12}:{k.minute:02d}"
+    return f"{k.month}월 {k.day}일({_WEEK[k.weekday()]}) {t}" if with_date else t
 
 
-def _to24(h, mi, ap):
-    if not ap:  # 24시간제 (17:00 UTC)
-        return int(h) % 24, int(mi or 0)
-    h = int(h) % 12
-    if ap.lower().startswith("p"):
-        h += 12
-    return h, int(mi or 0)
+def kst_range(a, b):
+    same = a.astimezone(KST).date() == b.astimezone(KST).date()
+    return f"{kst_text(a)} ~ {kst_text(b, with_date=not same)}"
 
 
-def _mkdate(m, year):
-    try:
-        return datetime(int(m.group(3)) if m.group(3) else year,
-                        _MONTHS[m.group(1).lower()[:3]], int(m.group(2)))
-    except ValueError:
+def _tz(z):
+    """'PST' / 'UTC-8' → 시간대"""
+    z = z.strip(" \t()").upper()
+    m = re.match(r"(?:UTC|GMT)\s*([-+])\s*(\d{1,2})", z)
+    if m:
+        return timezone(timedelta(hours=int(m.group(2)) * (1 if m.group(1) == "+" else -1)))
+    return ZoneInfo(_TZ[re.match(r"[A-Z]+", z).group(0)])
+
+
+def _clock(t, ap_hint=""):
+    m = re.match(r"(\d{1,2})(?::(\d{2}))?\s*([ap])?", t.strip(), re.I)
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or ap_hint or "").lower()
+    if ap:
+        h = h % 12 + (12 if ap == "p" else 0)
+    if h > 24 or mi > 59:
+        raise ValueError(t)
+    return h % 24, mi
+
+
+def _ap(t):
+    m = re.search(r"([ap])\.?m", t, re.I)
+    return m.group(1) if m else ""
+
+
+def _date(text, now):
+    """'December 17, 2026' → 날짜. 연도가 없으면 공지 날짜에서 가장 가까운 해 (12월에 나온 1월 공지 = 내년)."""
+    m = _DATE.search(text or "")
+    if not m:
         return None
-
-
-def _find_date(before, tz):
-    """시간 앞쪽 글에서 가장 가까운 날짜를 찾음.
-    'Dec 18 - Dec 31, 2026' 같은 기간이면 (시작날짜, 끝날짜)."""
-    window = before[-200:]
-    found = list(_DATE.finditer(window))
-    if not found:
-        return None, None
-    last = found[-1]
-    year = int(last.group(3)) if last.group(3) else datetime.now(tz).year
-    end = _mkdate(last, year)
-    if len(found) >= 2 and re.fullmatch(r"\s*(-|–|—|to|~|through)\s*",
-                                        window[found[-2].end():last.start()], re.I):
-        return _mkdate(found[-2], year), end
-    return end, end
-
-
-def plain_time_notes(text):
-    """영어 본문 속 'PST' 같은 시간 표기를 찾아 한국시간 설명으로 바꿔 줌.
-    돌려주는 값: [(시작, 끝, 원래글+한국시간 설명, 요약용 한국시간)]"""
+    mon, day = _MONTHS[m.group("m").lower()[:3]], int(m.group("d"))
+    years = [int(m.group("y"))] if m.group("y") else [now.year - 1, now.year, now.year + 1]
     out = []
-    for m in _PLAIN_TIME.finditer(text):
-        if not m.group(5) and not m.group(6):
-            continue  # 'December 17 PST' 처럼 시각이 아닌 숫자는 건너뜀
-        if m.group(1) and not m.group(2) and not m.group(3):
+    for y in years:
+        try:
+            out.append(datetime(y, mon, day))
+        except ValueError:
+            pass
+    base = now.replace(tzinfo=None)
+    return min(out, key=lambda d: abs(d - base)) if out else None
+
+
+def plain_time_notes(text, now=None):
+    """본문 속 'PST' 같은 시간 표기를 찾아 한국시간으로 바꿔 줌. [(시작, 끝, 한국시간)]"""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for m in _TIME_EXPR.finditer(text):
+        g = m.groupdict()
+        try:
+            if g["t0"]:
+                z1 = z2 = g["z0"]
+                d1, t1, d2, t2 = g["d0"], g["t0"], g["e0"], g["u0"]
+            elif g["t1"]:
+                z1, z2 = g["z1"] or g["y1"], g["y1"]
+                d1, t1, d2, t2 = g["d1"] or g["f1"], g["t1"], g["e1"], g["u1"]
+            else:
+                z1 = z2 = g["z2"]
+                d1, t1, d2, t2 = g["d2"] or g["f2"], g["t2"], None, None
+            tz1, tz2 = _tz(z1), _tz(z2)
+            date1 = _date(d1, now.astimezone(tz1))
+            if not date1:  # 바로 앞 200자 안의 날짜 ('Dec 18 - Dec 31' 이면 시작·끝)
+                window = text[max(0, m.start() - 200):m.start()]
+                found = list(_DATE.finditer(window))
+                if found:
+                    date1 = _date(found[-1].group(0), now.astimezone(tz1))
+                    if t2 and not d2 and len(found) >= 2 and re.fullmatch(
+                            _DASH, window[found[-2].end():found[-1].start()], re.I):
+                        d2 = found[-1].group(0)
+                        date1 = _date(found[-2].group(0), now.astimezone(tz1))
+            begin = m.start()
+            if d1 and t2 and not d2:  # 'Dec 18 - Dec 31, 2026 5:00 AM - 4:00 PM PST'
+                pre = _RANGE_HEAD.search(text[:begin])
+                if pre:
+                    d2, date1, begin = d1, _date(pre.group(1), now.astimezone(tz1)), pre.start(1)
+            known = bool(date1)
+            base = date1 or now.astimezone(tz1).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+            h, mi = _clock(t1, _ap(t2) if t2 and not _ap(t1) else "")
+            a = base.replace(hour=h, minute=mi, tzinfo=tz1)
+            b = None
+            if t2:
+                h, mi = _clock(t2)
+                b = (_date(d2, now.astimezone(tz2)) or base).replace(hour=h, minute=mi, tzinfo=tz2)
+                if b <= a and not d2:
+                    b += timedelta(days=1)
+        except (ValueError, KeyError):
             continue
-        tz = ZoneInfo(_TZ[m.group(7).upper()])
-        date, end_date = _find_date(text[: m.start()], tz)
-        today = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
-        times = []
-        if m.group(1):
-            times.append(_to24(m.group(1), m.group(2), m.group(3)))
-        times.append(_to24(m.group(4), m.group(5), m.group(6)))
-        if len(times) == 2:
-            bases = [date or today, end_date or date or today]
+        if known:
+            ko = kst_range(a, b) if b else kst_text(a)
         else:
-            bases = [end_date or today]
-        dts = [b.replace(hour=h, minute=mi, tzinfo=tz) for b, (h, mi) in zip(bases, times)]
-        if len(dts) == 2 and dts[1] <= dts[0]:
-            dts[1] += timedelta(days=1)
-        if date:
-            ko = " ~ ".join(kst_text(d) for d in dts)
-        else:  # 날짜가 없으면 시각만, 날짜가 바뀌면 표시
-            parts = []
-            for d in dts:
-                k = d.astimezone(KST)
-                shift = (k.date() - d.date()).days
-                ampm = "오전" if k.hour < 12 else "오후"
-                parts.append(f"{ampm} {k.hour % 12 or 12}:{k.minute:02d}"
-                             + (" (한국은 다음날)" if shift > 0 else ""))
-            ko = " ~ ".join(parts)
-        out.append((m.start(), m.end(), f"{m.group(0)} (🇰🇷 한국시간 {ko})", ko))
+            def bare(d):
+                return kst_text(d, False) + (" (한국은 다음날)" if d.astimezone(KST).date() > d.date() else "")
+            ko = f"{bare(a)} ~ {bare(b)}" if b else bare(a)
+        out.append((begin, m.end(), ko))
     return out
 
 
-def discord_ts_kst(token):
-    """'<t:1797...:F>' → '12월 17일(목) 오후 10:00'"""
-    m = re.match(r"<t:(\d+)", token)
-    return kst_text(datetime.fromtimestamp(int(m.group(1)), tz=timezone.utc)) if m else None
+_TS = r"<t:(\d+)(?::[a-zA-Z])?>"
+_TS_RANGE = re.compile(rf"(?:\bfrom\s+)?{_TS}\s*(?:-|–|—|~|to|until|through)\s*{_TS}", re.I)
+_TS_ONE = re.compile(_TS)
+
+
+def _from_ts(sec):
+    return datetime.fromtimestamp(int(sec), tz=timezone.utc)
 
 
 # ---------------------------------------------------------------- 번역 (무료)
-_PROTECT = re.compile(
-    r"(<t:\d+(?::[a-zA-Z])?>"
-    r"|<a?:\w+:\d+>"
-    r"|<[@#][!&]?\d+>"
-    r"|https?://[^\s)>\]]+)"
-)
+# 공식 서버의 역할 태그: '@News' '@ClassicWorld News' '@CS Updates' (우리 서버에선 의미 없음)
+_ROLE_TAG = re.compile(
+    r"[ \t]*(?:<@&\d+>|(?<![\w/.])@(?!everyone\b|here\b)[A-Z]\w*(?:[ \t]+(?:World|CS|News|Updates?|Events?"
+    r"|Sales?|Maintenance|Announcements?)\b)*)")
+_URL = re.compile(r"<?https?://[^\s)>\]]+>?")
+_TOKEN = re.compile(r"\[\s?\[\s?(\d+)\s?\]\s?\]")
+
+# 번역 전에 뜻이 분명한 영어로 바꿔 둠
+_BEFORE = [
+    (re.compile(r"\bwe are (?:now )?live\b", re.I), "The servers are now open"),
+    (re.compile(r"\bgame is (?:back )?up,? (?:ya['’]?ll|y['’]all)", re.I), "The game servers are now open, everyone"),
+    (re.compile(r"\*\*(not|will not|all|no)\*\*", re.I), r"\1"),
+    (re.compile(r"\bLith Harbou?r\b", re.I), "Lith Harbor"),
+]
+# 번역 후 메이플에서 쓰는 말로 바꿈: (번역기가 쓰는 말, 바꿀 말, 원문에 있어야 하는 영어)
+_AFTER = [
+    (r"유지\s?보수|유지\s?관리|정비", "점검", r"maintenance"),
+    (r"애완동물|반려동물", "펫", r"\bpets?\b"),
+    (r"왕실 스타일", "로얄 스타일", r"royal styles?"),
+    (r"칠면조|터키", "칠면조", r"\bturkey\b"),
+    (r"신체 건강|체력 단련|체력|피지컬 피트니스", "피지컬 피트니스", r"physical fitness"),
+    (r"Lith Harbou?r|리스 ?하버|리스 ?항구|리스 ?항", "리스항구", r"lith harbor"),
+    (r"캐시 ?샵|현금 ?상점|캐쉬 ?샵|캐시 ?상점", "캐시샵", r"cash shop"),
+    (r"클래식 ?월드", "클래식 월드", r"classic ?world"),
+    (r"Henesys|헤네시스", "헤네시스", r"henesys"),
+    (r"거기서 (?:만나요|뵙겠습니다|봐요)", "이벤트에서 만나요", r"see you there"),
+]
+_PARTICLE = {"를": "을", "는": "은", "가": "이", "와": "과", "로": "으로"}
 
 
-def _protect(text):
-    saved = []
-
-    def repl(m):
-        saved.append(m.group(0))
-        return f" QZX{len(saved) - 1}QZX "
-
-    return _PROTECT.sub(repl, text), saved
+def _has_final(word):
+    code = ord(word[-1]) - 0xAC00
+    return 0 <= code < 11172 and code % 28 != 0
 
 
-def _restore(text, saved):
-    def repl(m):
-        i = int(m.group(1))
-        return saved[i] if i < len(saved) else m.group(0)
+def _polish(ko, en):
+    for pat, new, need in _AFTER:
+        if not re.search(need, en, re.I):
+            continue
 
-    return re.sub(r"\s?QZX\s?(\d+)\s?QZX\s?", repl, text)
+        def fix(m, new=new):
+            mark, josa = m.group(1) or "", m.group(2) or ""
+            if _has_final(new):
+                josa = _PARTICLE.get(josa, josa)
+            else:
+                josa = {v: k for k, v in _PARTICLE.items()}.get(josa, josa)
+            return new + mark + josa
+        ko = re.sub(rf"(?:{pat})(\*\*)?(으로|를|을|는|은|가|이|와|과|로)?(?=[^가-힣]|$)", fix, ko)
+        ko = re.sub(pat, new, ko)
+    return ko
+
+
+def _tidy_bold(line):
+    """번역기가 망가뜨린 굵은 글씨(**) 정리."""
+    parts = line.split("**")
+    if len(parts) % 2 == 0:  # 짝이 안 맞으면 별표만 뺌
+        return "".join(parts)
+    out = parts[0]
+    for i in range(1, len(parts)):
+        seg = parts[i]
+        if i % 2:
+            core = seg.strip()
+            if core:
+                lead, tail = seg[:len(seg) - len(seg.lstrip())], seg[len(seg.rstrip()):]
+                out += f"{lead}**{core}**{tail}"
+            else:
+                out += seg
+        else:
+            out += seg
+    return out
 
 
 def _chunks(text, size):
@@ -313,9 +435,10 @@ def _chunks(text, size):
             if buf:
                 out.append(buf)
                 buf = ""
-            out.append(line[:size])
-            line = line[size:]
-        if len(buf) + len(line) + 1 > size:
+            cut = line.rfind(" ", size // 2, size) + 1 or size  # 단어 중간에서 안 자름
+            out.append(line[:cut])
+            line = line[cut:]
+        if buf and len(buf) + len(line) + 1 > size:
             out.append(buf)
             buf = line
         else:
@@ -325,44 +448,148 @@ def _chunks(text, size):
     return out
 
 
-def translate_ko(text):
-    """번역문 + 한국시간 요약 줄. 디스코드 시간 표시(<t:…>)와
-    'PST' 같은 시간 표기는 모두 한국시간 글자로 바꿔서 넣음."""
-    if not text.strip():
-        return ""
-    # 1) 'PST' 같은 글자 시간 → 원문 + 한국시간 설명 (번역기가 못 건드리게 보호)
-    notes = plain_time_notes(text)
-    for idx in range(len(notes) - 1, -1, -1):
-        start, end = notes[idx][0], notes[idx][1]
-        text = text[:start] + f"@@KST{idx}@@" + text[end:]
-    pre_saved = [n[2] for n in notes]
-    kst_summary = [n[3] for n in notes]
-    protected, saved = _protect(text)
-    for i, rep in enumerate(pre_saved):
-        protected = protected.replace(f"@@KST{i}@@", f" QZX{len(saved)}QZX ")
-        saved.append(rep)
-    # 2) 디스코드 시간 표시 → 한국시간 글자
-    for i, tok in enumerate(saved):
-        ko = discord_ts_kst(tok) if tok.startswith("<t:") else None
-        if ko:
-            saved[i] = f"**{ko}** (한국시간)"
-            kst_summary.append(ko)
-    pieces = []
-    for chunk in _chunks(protected, 1800):
-        r = requests.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": chunk},
-            timeout=30,
-        )
-        r.raise_for_status()
-        data = r.json()
-        pieces.append("".join(seg[0] for seg in data[0] if seg and seg[0]))
-        time.sleep(0.3)
-    body = _restore("\n".join(pieces), saved)
-    if kst_summary:
-        uniq = list(dict.fromkeys(kst_summary))
-        body = "🕐 **한국시간 기준: " + " / ".join(uniq) + "**\n\n" + body
-    return body
+def _google(text):
+    r = requests.get(
+        "https://translate.googleapis.com/translate_a/single",
+        params={"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": text}, timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
+
+
+def _mymemory(text):
+    out = []
+    for line in text.split("\n"):  # 한 번에 500바이트까지라 문장 단위로 나눔
+        if not re.search(r"[A-Za-z]", _TOKEN.sub("", line)):
+            out.append(line)
+            continue
+        pieces, buf = [], ""
+        for sent in re.split(r"(?<=[.!?])\s+", line):
+            for part in _chunks(sent, 400):
+                if buf and len((buf + " " + part).encode()) > 450:
+                    pieces.append(buf)
+                    buf = part
+                else:
+                    buf = f"{buf} {part}".strip()
+        pieces.append(buf)
+        done = []
+        for piece in pieces:
+            r = requests.get("https://api.mymemory.translated.net/get",
+                             params={"q": piece, "langpair": "en|ko"}, timeout=20)
+            data = r.json() if r.status_code == 200 else {}
+            ko = (data.get("responseData") or {}).get("translatedText") or ""
+            if str(data.get("responseStatus")) != "200" or data.get("quotaFinished") or not ko:
+                raise RuntimeError(f"HTTP {r.status_code}/{data.get('responseStatus')}")
+            done.append(html.unescape(ko))
+            time.sleep(0.3)
+        out.append(" ".join(done))
+    return "\n".join(out)
+
+
+class TranslateError(Exception):
+    pass
+
+
+_google_rest = {"until": 0.0}
+
+
+def _translate_chunk(chunk):
+    """구글 → 막히면 예비 번역. 자리표시([[0]])가 빠지거나 겹친 결과는 버림."""
+    want = sorted(_TOKEN.findall(chunk))
+    why = []
+    for name, fn, tries in (("구글", _google, 2), ("예비", _mymemory, 2)):
+        if name == "구글" and time.time() < _google_rest["until"]:
+            continue
+        for i in range(tries):
+            try:
+                ko = fn(chunk)
+                if sorted(_TOKEN.findall(ko)) == want and re.search(r"[가-힣]", ko):
+                    return ko
+                if name == "구글" and "\n" in chunk:  # 줄 단위로 다시
+                    ko = "\n".join(fn(ln) if re.search(r"[A-Za-z]{2}", _TOKEN.sub("", ln)) else ln
+                                   for ln in chunk.split("\n"))
+                    if sorted(_TOKEN.findall(ko)) == want:
+                        return ko
+                why.append(f"{name}: 시간·링크 자리가 깨짐")
+                break
+            except Exception as e:
+                why.append(f"{name}: {e if isinstance(e, RuntimeError) else type(e).__name__}")
+                if name == "구글" and "429" in str(e):
+                    _google_rest["until"] = time.time() + 600  # 차단되면 10분 쉼
+                    break
+                if i + 1 < tries:
+                    time.sleep(2)
+    raise TranslateError(" / ".join(why) or "번역 서비스 쉬는 중")
+
+
+def _prepare(text, now=None):
+    """번역기에 보낼 글과, 번역 후 되돌릴 조각·한국시간 목록을 만듦."""
+    text = re.sub(r"<a?:\w+:\d+>[ \t]*", "", text)  # 공식 서버 전용 이모지
+    text = re.sub(r"<#\d+>", "공식 디스코드 채널", text)
+    text = _ROLE_TAG.sub("", text)
+    for pat, new in _BEFORE:
+        text = pat.sub(new, text)
+    saved, times = [], []
+
+    def keep(value):
+        saved.append(value)
+        return f"[[{len(saved) - 1}]]"
+
+    def keep_time(ko):
+        times.append(ko)
+        return keep(f"**{ko} (한국시간)**")
+
+    text = _URL.sub(lambda m: keep(m.group(0)), text)
+    text = _TS_RANGE.sub(lambda m: "at " + keep_time(kst_range(_from_ts(m.group(1)), _from_ts(m.group(2)))), text)
+    text = _TS_ONE.sub(lambda m: keep_time(kst_text(_from_ts(m.group(1)))), text)
+    for start, end, ko in reversed(plain_time_notes(text, now)):
+        lead = text[:start]
+        tail = text[end:]
+        if lead.endswith("**") and tail.startswith("**"):
+            lead, tail = lead[:-2], tail[2:]
+        text = lead + keep_time(ko) + tail
+    # 위에서 뒤에서부터 넣었으니 본문에 나온 순서로 정리
+    order = [int(i) for i in _TOKEN.findall(text)]
+    marks = [saved[i] for i in order if saved[i].endswith("(한국시간)**")]
+    times = [t[2:].rsplit(" (한국시간)", 1)[0] for t in marks]
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), saved, list(dict.fromkeys(times))
+
+
+def time_header(times):
+    return f"🕐 **한국시간 기준: {' / '.join(times)}**\n\n" if times else ""
+
+
+def translate_ko(text, now=None):
+    """번역문 + 한국시간 요약 줄. 시간 표기는 모두 한국시간으로 바꿔서 넣음."""
+    source, saved, times = _prepare(text, now)
+    if re.search(r"[A-Za-z]{2}", _TOKEN.sub("", source)):
+        body = []
+        for chunk in _chunks(source, 1500):
+            body.append(_polish(_translate_chunk(chunk), chunk))
+            time.sleep(0.3)
+        body = "\n".join(body)
+    else:
+        body = source
+    for i, value in enumerate(saved):  # '(한국시간) 에서' → '(한국시간)에'
+        if value.endswith("(한국시간)**"):
+            body = re.sub(rf"(\[\s?\[\s?{i}\s?\]\s?\]) ?(\*\*)? ?(?:에서|에)(?=[^가-힣]|$)",
+                          lambda m: m.group(1) + (m.group(2) or "") + "에", body)
+    lines = []
+    for line in body.split("\n"):
+        line = _tidy_bold(line)
+
+        def restore(m, line=line):
+            value = saved[int(m.group(1))]
+            if value.startswith("**"):
+                if line[:m.start()].count("**") % 2:  # 이미 굵은 글씨 안이면 별표 중복 안 함
+                    value = value[2:-2]
+                before = line[m.start() - 1:m.start()]
+                if before and (before.isalnum() or before in ",.!?)"):
+                    value = " " + value
+            return value
+        lines.append(_TOKEN.sub(restore, line))
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return time_header(times) + body
 
 
 # ---------------------------------------------------------------- 서버 정보 찾기
@@ -391,7 +618,7 @@ def resolve_feed(feed, layout):
 
 
 # ---------------------------------------------------------------- 올리기
-def send_embeds(channel_id, title, text, color, ping=None, images=None, url=None):
+def send_embeds(channel_id, title, text, color, ping=None, images=None, url=None, on_first=None):
     chunks = _chunks(text, EMBED_TEXT_LIMIT) or [" "]
     images = images or []
     for i, chunk in enumerate(chunks):
@@ -406,6 +633,8 @@ def send_embeds(channel_id, title, text, color, ping=None, images=None, url=None
         if ping and i == 0:
             payload["content"], payload["allowed_mentions"] = ping
         api("POST", f"/channels/{channel_id}/messages", json=payload)
+        if i == 0 and on_first:
+            on_first()
     for extra in images[1:4]:
         api("POST", f"/channels/{channel_id}/messages",
             json={"content": extra, "allowed_mentions": {"parse": []}})
@@ -419,34 +648,113 @@ def ping_for(feed, ids):
     return None
 
 
-def relay(msg, feed, ids):
+PENDING_MARK = "⏳ 번역 중이에요"
+OLD_ERROR_MARK = "(번역 서비스 오류로"
+IMAGE_ONLY = "🖼️ 공지 이미지"
+
+
+def _sent_at(message_id):
+    return datetime.fromtimestamp(((int(message_id) >> 22) + 1420070400000) / 1000, tz=timezone.utc)
+
+
+def pending_text(original, now=None):
+    """번역이 막혔을 때: 한국시간은 바로 알려 주고, 번역은 되는 대로 이 글을 고쳐서 채움."""
+    try:
+        header = time_header(_prepare(original, now)[2])
+    except Exception:
+        header = ""
+    return header + PENDING_MARK + ". 끝나면 이 글이 자동으로 번역본으로 바뀌어요. (원문은 바로 아래)"
+
+
+def relay(msg, feed, ids, on_first=None, prev_id=None):
     original = message_text(msg)
     images = message_images(msg)
     if not original and not images:
         return
     jump = f"https://discord.com/channels/{ids['guild']}/{ids['src']}/{msg['id']}"
-    try:
-        translated = translate_ko(original) if original else ""
-        # 공식 서버 전용 역할(@News 등)은 우리 서버에선 「알 수 없는 역할」로 보여서 지움
-        translated = re.sub(r"[ \t]*<@&\d+>", "", translated)
-        translated = re.sub(r"\n{3,}", "\n\n", translated).strip()
-    except Exception as e:
-        translated = f"(번역 서비스 오류로 이번 글은 번역하지 못했어요: {e})"
+    now = _sent_at(msg["id"])
 
-    send_embeds(ids["dst"], feed["title"], translated or "(본문 없음 · 이미지 공지)",
-                TRANSLATED_COLOR, ping=ping_for(feed, ids), images=images)
-    send_embeds(ids["dst"], "📄 원본 (공식 디스코드 그대로)", original or "(본문 없음)",
-                ORIGINAL_COLOR, url=jump)
+    if not original:  # 이미지만 있는 글: 바로 앞 공지에 딸린 그림이면 알림을 또 보내지 않음
+        follow = bool(prev_id) and now - _sent_at(prev_id) < timedelta(minutes=10)
+        send_embeds(ids["dst"], feed["title"], IMAGE_ONLY, TRANSLATED_COLOR,
+                    ping=None if follow else ping_for(feed, ids), images=images, url=jump, on_first=on_first)
+        return
+
+    try:
+        translated = translate_ko(original, now)
+    except Exception as e:
+        print(f"[{feed['key']}] 번역 실패, 나중에 다시 시도: {e}")
+        translated = pending_text(original, now)
+        _pending[feed["key"]] = True
+    send_embeds(ids["dst"], feed["title"], translated, TRANSLATED_COLOR,
+                ping=ping_for(feed, ids), images=images, url=jump, on_first=on_first)
+    try:
+        send_embeds(ids["dst"], "📄 원본 (공식 디스코드 그대로)", original, ORIGINAL_COLOR, url=jump)
+    except Exception as e:  # 번역본은 이미 올라갔으니 다시 알림 보내지 않음
+        print(f"[{feed['key']}] 원본 붙이기 실패: {e}")
+
+
+# 번역을 못 채운 글이 있는지 (켜질 때는 한 번 확인)
+_pending, _pending_next, _pending_fails = {}, {}, {}
+
+
+def retry_pending(feed, ids):
+    """번역에 실패했던 글을 찾아서, 새 알림 없이 그 글을 번역본으로 고침."""
+    key = feed["key"]
+    if not _pending.get(key, True) or time.time() < _pending_next.get(key, 0):
+        return
+    pat = re.compile(rf"/channels/{ids['guild']}/{ids['src']}/(\d+)")
+    recent = api("GET", f"/channels/{ids['dst']}/messages", params={"limit": 100}) or []
+    recent.sort(key=lambda m: int(m["id"]))
+    left = 0
+    for i, m in enumerate(recent):
+        embed = (m.get("embeds") or [{}])[0]
+        text = embed.get("description") or ""
+        if embed.get("title") != feed["title"] or not (PENDING_MARK in text or text.startswith(OLD_ERROR_MARK)):
+            continue
+        hit = pat.search(embed.get("url") or "")
+        if not hit and i + 1 < len(recent):  # 예전 글은 바로 다음 「원본」 글에 링크가 있음
+            hit = pat.search(((recent[i + 1].get("embeds") or [{}])[0]).get("url") or "")
+        if not hit:
+            continue
+        try:
+            rewrite(m, hit.group(1), feed, ids)
+            print(f"[{key}] 밀렸던 번역 채움: {hit.group(1)}")
+        except ApiError as e:
+            if e.status not in (403, 404):  # 원본이 지워졌거나 내 글이 아니면 그만둠
+                left += 1
+            print(f"[{key}] 밀린 번역 처리 실패: {e}")
+        except Exception as e:
+            left += 1
+            print(f"[{key}] 밀린 번역 다시 실패: {e}")
+        time.sleep(1)
+    _pending[key] = left > 0
+    _pending_fails[key] = _pending_fails.get(key, 0) + 1 if left else 0
+    _pending_next[key] = time.time() + min(900, 60 * 2 ** (_pending_fails[key] - 1)) if left else 0
+
+
+def rewrite(posted, source_id, feed, ids):
+    """이미 올린 번역 글(posted)을 다시 번역해서 수정."""
+    src = api("GET", f"/channels/{ids['src']}/messages/{source_id}")
+    body = _chunks(translate_ko(message_text(src), _sent_at(source_id)), EMBED_TEXT_LIMIT)
+    embed = {"title": feed["title"], "description": body[0], "color": TRANSLATED_COLOR,
+             "url": f"https://discord.com/channels/{ids['guild']}/{ids['src']}/{source_id}"}
+    images = message_images(src)
+    if images:
+        embed["image"] = {"url": images[0]}
+    api("PATCH", f"/channels/{ids['dst']}/messages/{posted['id']}",
+        json={"embeds": [embed], "allowed_mentions": {"parse": []}})
 
 
 _CHECKED_DST = set()
+_bad = {}
 
 
 def last_posted_source_id(ids):
-    """번역 채널 최근 글의 「원본」 링크에서 마지막으로 처리한 원본 글 번호를 찾음."""
+    """번역 채널 최근 글의 원본 링크에서 마지막으로 처리한 원본 글 번호를 찾음."""
     pat = re.compile(rf"/channels/{ids['guild']}/{ids['src']}/(\d+)")
     best = None
-    for m in api("GET", f"/channels/{ids['dst']}/messages", params={"limit": 50}) or []:
+    for m in api("GET", f"/channels/{ids['dst']}/messages", params={"limit": 100}) or []:
         for e in m.get("embeds", []):
             hit = pat.search(e.get("url", "") or "")
             if hit and (best is None or int(hit.group(1)) > int(best)):
@@ -471,8 +779,8 @@ def process_feed(feed, ids, test_mode):
     last_id = load_state(state)
     if feed["key"] not in _CHECKED_DST:
         # 실행이 중간에 끊겨 저장이 안 됐어도, 번역 채널에 이미 올린 글은 다시 올리지 않음
-        _CHECKED_DST.add(feed["key"])
         posted = last_posted_source_id(ids)
+        _CHECKED_DST.add(feed["key"])
         if posted and (not last_id or int(posted) > int(last_id)):
             last_id = posted
             save_state(state, posted)
@@ -485,8 +793,17 @@ def process_feed(feed, ids, test_mode):
     new = api("GET", f"/channels/{ids['src']}/messages", params={"after": last_id, "limit": 50})
     new.sort(key=lambda m: int(m["id"]))
     for msg in new:
-        relay(msg, feed, ids)
+        done = lambda mid=msg["id"]: save_state(state, mid)  # 알림이 나간 순간 저장 → 같은 알림 반복 방지
+        try:
+            relay(msg, feed, ids, on_first=done, prev_id=last_id)
+        except ApiError as e:
+            if load_state(state) != msg["id"]:  # 아직 하나도 못 올림
+                _bad[msg["id"]] = _bad.get(msg["id"], 0) + 1
+                if e.status != 400 or _bad[msg["id"]] < 5:
+                    raise
+            print(f"[{feed['key']}] {msg['id']} 일부를 못 올림: {e}")
         save_state(state, msg["id"])
+        last_id = msg["id"]
         time.sleep(1)
     if new:
         print(f"[{feed['key']}] 새 공지 {len(new)}개 처리")
@@ -510,8 +827,9 @@ def sync_signup(feed, ids):
         try:
             api("GET", f"/channels/{ids['dst']}/messages/{msg_id}")
             exists = True
-        except ApiError:
-            exists = False
+        except ApiError as e:
+            if e.status != 404:  # 잠깐 오류일 땐 새로 올리지 않음 (신청자 역할이 날아가는 것 방지)
+                raise
     if not exists:
         sent = api("POST", f"/channels/{ids['dst']}/messages", json={
             "embeds": [{
@@ -567,7 +885,8 @@ def sync_signup(feed, ids):
     for uid in have - wanted:
         api("DELETE", f"/guilds/{ids['guild']}/members/{uid}/roles/{ids['role']}")
         time.sleep(0.5)
-    print(f"[{feed['key']}] 알림 신청자 {len(wanted)}명 (추가 {len(wanted - have)}, 해제 {len(have - wanted)})")
+    if wanted != have:
+        print(f"[{feed['key']}] 알림 신청자 {len(wanted)}명 (추가 {len(wanted - have)}, 해제 {len(have - wanted)})")
 
 
 # ── 🎶노래신청 사용법: 항상 채팅 맨 아래에 보이게 (스티키) ──
@@ -579,8 +898,7 @@ STICKY_TEXT = (
     STICKY_MARK + "\n"
     "1️⃣ 🔊음악듣기 방에 들어가기\n"
     "2️⃣ 여기에 `!!p 노래제목` 치기 → 유튜브에서 찾아서 틀어줘요 (예: `!!p 양아지 니아`)\n"
-    "3️⃣ 지금 노래 끄고 다음 곡 바로: `!!fi`\n"
-    "🔁 반복 켜기/끄기: `!!repeat on` / `!!repeat off`"
+    "3️⃣ 지금 노래 끄고 다음 곡 바로: `!!fi`"
 )
 _sticky = {"me": None, "id": None}
 
@@ -593,7 +911,8 @@ def keep_sticky():
     msgs = api("GET", f"/channels/{STICKY_CHANNEL}/messages", params={"limit": 50}) or []
     mine = [m for m in msgs if m["author"]["id"] == _sticky["me"]
             and m.get("content", "").startswith(STICKY_MARK)]
-    if msgs and mine and msgs[0]["id"] == mine[0]["id"] and len(mine) == 1:
+    if msgs and mine and msgs[0]["id"] == mine[0]["id"] and len(mine) == 1 \
+            and mine[0]["content"].strip() == STICKY_TEXT.strip():
         _sticky["id"] = mine[0]["id"]
         return  # 이미 맨 아래에 있음
     for m in mine:  # 위로 밀려난 사용법은 지우고
@@ -614,6 +933,8 @@ def run_once(layout, test_mode, do_signup):
             continue
         try:
             process_feed(feed, ids, test_mode)
+            if not test_mode:
+                retry_pending(feed, ids)
         except Exception as e:
             problems.append(f"[{feed['key']}] 공지 처리 실패: {e}")
         if do_signup:
