@@ -425,6 +425,9 @@ _AFTER = [
     (r"캐시 ?샵|현금 ?상점|캐쉬 ?샵|캐시 ?상점", "캐시샵", r"cash shop"),
     (r"클래식 ?월드", "클래식 월드", r"classic ?world"),
     (r"Henesys|헤네시스", "헤네시스", r"henesys"),
+    (r"예기치 않은|예상치 못한|예정되지 않은|예정에 없던|비정기적인", "긴급", r"\bunscheduled\b"),
+    (r"예정된(?= .{0,12}(?:점검|패치))", "정기", r"\bscheduled\b"),
+    (r"인내심을 (?:가져|가지고 기다려) ?주셔서|인내해 ?주셔서", "기다려 주셔서", r"patience"),
     (r"금지된 계정", "정지된 계정", r"banned"),
     (r"금지된 수", "정지된 수", r"banned"),
     (r"총 금지 수", "총 정지 수", r"banned"),
@@ -588,6 +591,9 @@ def _prepare(text, now=None):
         times.append(ko)
         return keep(f"**{ko} (한국시간)**")
 
+    # '[HERE](주소)' 는 통째로 보호 → 번역기가 링크를 풀어 버리지 못함
+    text = re.sub(r"(?:\*\*)?\[\s*(?:\*\*)?here!?(?:\*\*)?\s*\]\((<?https?://[^\s)]+)\)(?:\*\*)?",
+                  lambda m: keep(f"**[여기]({m.group(1)})**"), text, flags=re.I)
     text = _URL.sub(lambda m: keep(m.group(0)), text)
     text = _TS_RANGE.sub(lambda m: "at " + keep_time(kst_range(_from_ts(m.group(1)), _from_ts(m.group(2)))), text)
     text = _TS_ONE.sub(lambda m: keep_time(kst_text(_from_ts(m.group(1)))), text)
