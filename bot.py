@@ -32,6 +32,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from terms import NAMES, TERMS
+
 API = "https://discord.com/api/v10"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_DIR = os.path.join(BASE_DIR, "state")
@@ -370,6 +372,24 @@ _BEFORE = [
     (re.compile(r"\*\*(not|will not|all|no)\*\*", re.I), r"\1"),
     (re.compile(r"\bLith Harbou?r\b", re.I), "Lith Harbor"),
 ]
+def _term_re(words, flags=0):
+    return re.compile(r"(?<![\w가-힣])(?:" + "|".join(re.escape(w).replace(r"\ ", r"\s+")
+                      for w in sorted(words, key=len, reverse=True)) + r")(?![A-Za-z0-9_])", flags)
+
+
+_TERMS = {k.lower(): v for k, v in TERMS.items()}
+_TERMS_RE, _NAMES_RE = _term_re(_TERMS, re.I), _term_re(NAMES)
+
+
+def _maple_terms(text):
+    """영어 원문 속 메이플 용어를 미리 한국 메이플 용어로 바꿔 둠 (번역기가 직역하지 못하게)."""
+    text = re.sub(r"\bunscheduled (.{1,30}?) maintenance\b", r"\1 긴급 점검", text, flags=re.I)
+    text = re.sub(r"\bscheduled (.{1,30}?) maintenance\b", r"\1 정기 점검", text, flags=re.I)
+    text = re.sub(r"\bClassicWorld\b", "Classic World", text)
+    text = _NAMES_RE.sub(lambda m: NAMES[re.sub(r"\s+", " ", m.group(0))], text)
+    return _TERMS_RE.sub(lambda m: _TERMS[re.sub(r"\s+", " ", m.group(0)).lower()], text)
+
+
 # 번역 후 메이플에서 쓰는 말로 바꿈: (번역기가 쓰는 말, 바꿀 말, 원문에 있어야 하는 영어)
 _AFTER = [
     (r"유지\s?보수|유지\s?관리|정비", "점검", r"maintenance"),
@@ -381,6 +401,11 @@ _AFTER = [
     (r"캐시 ?샵|현금 ?상점|캐쉬 ?샵|캐시 ?상점", "캐시샵", r"cash shop"),
     (r"클래식 ?월드", "클래식 월드", r"classic ?world"),
     (r"Henesys|헤네시스", "헤네시스", r"henesys"),
+    (r"금지된 계정", "정지된 계정", r"banned"),
+    (r"금지된 수", "정지된 수", r"banned"),
+    (r"총 금지 수", "총 정지 수", r"banned"),
+    (r"즐거운 휴일(?: 보내세요)?", "즐거운 연말 보내세요,", r"happy holidays"),
+    (r"인내심에", "기다려 주신 점", r"patience"),
     (r"거기서 (?:만나요|뵙겠습니다|봐요)", "이벤트에서 만나요", r"see you there"),
 ]
 _PARTICLE = {"를": "을", "는": "은", "가": "이", "와": "과", "로": "으로"}
@@ -451,7 +476,7 @@ def _chunks(text, size):
 def _google(text):
     r = requests.get(
         "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": text}, timeout=20)
+        params={"client": "gtx", "sl": "en", "tl": "ko", "dt": "t", "q": text}, timeout=20)
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}")
     return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
@@ -565,7 +590,7 @@ def translate_ko(text, now=None):
     if re.search(r"[A-Za-z]{2}", _TOKEN.sub("", source)):
         body = []
         for chunk in _chunks(source, 1500):
-            body.append(_polish(_translate_chunk(chunk), chunk))
+            body.append(_polish(_translate_chunk(_maple_terms(chunk)), chunk))
             time.sleep(0.3)
         body = "\n".join(body)
     else:
