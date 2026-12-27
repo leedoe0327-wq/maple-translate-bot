@@ -1,8 +1,9 @@
 # 1회성: 지난 번역 글을 새 모델 번역으로 교체 (수정이라 알림 없음). 봇과 똑같은 준비 방식 사용
 import json,re,time,bot
 out={"log":[]}; t0=time.time()
-while not bot.llm.ready() and time.time()-t0<900: time.sleep(5)
+while not bot.llm.ready() and time.time()-t0<420: time.sleep(5)
 out["ready"]=round(time.time()-t0); lay=bot.load_guild_layout()
+if not bot.llm.ready(): json.dump(out,open('out.json','w')); raise SystemExit('모델 안 켜짐')
 for f in bot.FEEDS:
     ids=bot.resolve_feed(f,lay); pat=re.compile(rf"/channels/{ids['guild']}/{ids['src']}/(\d+)")
     for m in bot.api("GET",f"/channels/{ids['dst']}/messages",params={"limit":100}):
