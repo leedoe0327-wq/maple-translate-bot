@@ -1,19 +1,28 @@
-# 번역 경로 시험 (디스코드에는 아무것도 안 올림)
-import json, os, time, requests
-T="Hi Maplers,\nWe will be performing an **Unscheduled Quanah World Maintenance** on [[0]]. Servers outside of Quanah World will **not** be affected.\nYou can find the details **[HERE]([[1]])**."
-S="Translate MapleStory (GMS) announcements from English to natural Korean as a Korean MapleStory notice would read. Keep [[0]] style placeholders, markdown and line breaks exactly. Output only the translation."
-out={}
-tok=os.environ["GITHUB_TOKEN"]
-try:
-    r=requests.get("https://models.github.ai/catalog/models",headers={"Authorization":"Bearer "+tok},timeout=30); out["catalog"]=[r.status_code,[m.get("id") for m in r.json()] if r.ok else r.text[:300]]
-except Exception as e: out["catalog"]=repr(e)
-for m in ["openai/gpt-4.1","openai/gpt-4o","openai/gpt-4.1-mini","openai/gpt-4o-mini"]:
-    try:
-        t=time.time(); r=requests.post("https://models.github.ai/inference/chat/completions",headers={"Authorization":"Bearer "+tok},json={"model":m,"temperature":0.2,"messages":[{"role":"system","content":S},{"role":"user","content":T}]},timeout=90)
-        out[m]=[r.status_code,round(time.time()-t,1),r.json()["choices"][0]["message"]["content"] if r.ok else r.text[:300]]
-    except Exception as e: out[m]=repr(e)
-for i in range(3):
-    r=requests.get("https://translate.googleapis.com/translate_a/single",params={"client":"gtx","sl":"en","tl":"ko","dt":"t","q":T},timeout=30)
-    out["google%d"%i]=[r.status_code,r.text[:500] if r.ok else ""]; time.sleep(5)
-r=requests.get("https://api.mymemory.translated.net/get",params={"q":"We will be performing an Unscheduled Quanah World Maintenance on [[0]].","langpair":"en|ko"},timeout=30); out["mymemory"]=[r.status_code,r.text[:400]]
+# 새 번역 미리보기 (게시 안 함) + 알림 신청 수 확인 (이름 없이 숫자만)
+import json, urllib.parse, bot
+api=bot.api; lay=bot.load_guild_layout(); out={}
+for f in bot.FEEDS:
+    ids=bot.resolve_feed(f,lay); rows=[]
+    ms=api("GET",f"/channels/{ids['src']}/messages",params={"limit":50})
+    for m in sorted(ms,key=lambda m:int(m["id"])):
+        t=bot.message_text(m)
+        if m["type"]!=0 or not t: continue
+        row={"id":m["id"]}
+        for name in ("google","backup"):
+            keep=bot._google
+            bot._google_rest["until"]=0 if name=="google" else 9e18
+            try: row[name]=bot.translate_ko(t,bot._sent_at(m["id"]))
+            except Exception as e: row[name]="ERR "+str(e)
+            if name=="google" and bot._google_rest["until"]: row["blocked"]=True
+            if name=="google" and len(rows)>3 : pass
+            if name=="backup" and len(rows)>=2: row.pop("backup",None)
+        rows.append(row)
+    out[f["key"]]=rows
+    if ids.get("role"):
+        e=urllib.parse.quote(f["signup_emoji"]); R={}
+        for mid in ("1583044629148999723","1583386414983282689"):
+            try: R[mid]={u["id"] for u in api("GET",f"/channels/{ids['dst']}/messages/{mid}/reactions/{e}",params={"limit":100}) if not u.get("bot")}
+            except Exception as ex: R[mid]=set(); out["err"+mid]=str(ex)[:150]
+        have={m["user"]["id"] for m in api("GET",f"/guilds/{ids['guild']}/members",params={"limit":1000}) if ids["role"] in m["roles"]}
+        a,b=R.values(); out["signup"]={"old":len(a),"new":len(b),"old_only":len(a-b),"have":len(have),"old_only_without_role":len(a-b-have)}
 json.dump(out,open("diag.json","w"),ensure_ascii=False,indent=1)
