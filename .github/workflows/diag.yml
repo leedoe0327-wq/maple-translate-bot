@@ -8,21 +8,20 @@ permissions:
 jobs:
   d:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        model: ["gemma4:12b", "gemma4:e4b", "qwen3:8b"]
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v5
-      - run: pip install -q requests; curl -fsSL https://ollama.com/install.sh | sh; for i in $(seq 60); do curl -sf localhost:11434/api/version && break; sleep 1; done
-      - run: ollama pull ${{ matrix.model }}; ollama list; free -g
+      - run: pip install -q requests
+      - env:
+          LLM_MODEL: translategemma:12b
+        run: |
+          nohup bash -c 'curl -fsSL https://ollama.com/install.sh | sh; for i in $(seq 90); do curl -sf localhost:11434/api/version && break; sleep 1; done; for i in 1 2 3; do ollama pull -q "$LLM_MODEL" && break; sleep 10; done' > /tmp/ollama_setup.log 2>&1 &
       - env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          LLM_MODEL: ${{ matrix.model }}
-        run: python diag.py
+          LLM_MODEL: translategemma:12b
+        run: python -u diag.py
       - if: always()
         run: |
-          F=res_$(echo '${{ matrix.model }}' | tr ':' '_').json; [ -f out.json ] || echo '"FAILED"' > out.json; cp out.json /tmp/$F
+          cp out.json result.json; cp /tmp/ollama_setup.log setup.txt
           git config user.name maple-bot; git config user.email maple-bot@users.noreply.github.com
-          for i in 1 2 3 4 5 6; do git fetch -q origin diag; git reset -q --hard origin/diag; cp /tmp/$F .; git add $F; git commit -qm $F; git push -q origin HEAD:diag && break; sleep $((RANDOM%6+2)); done
+          git add result.json setup.txt; git commit -qm result; git push -q

@@ -55,3 +55,9 @@ NAMES = {
     "Battle Mage": "배틀메이지", "Wild Hunter": "와일드헌터", "Xenon": "제논", "Mercedes": "메르세데스",
     "Angelic Buster": "엔젤릭버스터", "Cadena": "카데나", "Illium": "일리움", "Hoyoung": "호영", "Khali": "칼리",
 }
+
+# 보스 난이도: 'Hard Lotus' → '하드 스우'
+for _boss in ("Lotus", "Damien", "Lucid", "Gloom", "Darknell", "Verus Hilla", "Seren", "Kalos", "Kaling",
+              "Limbo", "Baldrix", "Black Mage", "Zakum", "Horntail", "Pink Bean", "Magnus", "Papulatus", "Vellum"):
+    for _en, _ko in (("Easy", "이지"), ("Normal", "노멀"), ("Chaos", "카오스"), ("Hard", "하드"), ("Extreme", "익스트림")):
+        NAMES[f"{_en} {_boss}"] = f"{_ko} {NAMES[_boss]}"

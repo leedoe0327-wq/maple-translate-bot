@@ -34,3 +34,14 @@ def translate(text, terms, timeout=900):
     out = r.json()["message"]["content"]
     out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
     return re.sub(r"^\[한국어 번역\]\s*", "", out)
+
+
+def ready():
+    """모델이 켜져 있고 내려받기가 끝났는지."""
+    if not MODEL:
+        return False
+    try:
+        r = requests.get(URL + "/api/tags", timeout=5)
+        return any(m.get("name", "").startswith(MODEL) for m in r.json().get("models", []))
+    except Exception:
+        return False
