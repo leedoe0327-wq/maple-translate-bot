@@ -1,18 +1,19 @@
-# 읽기 전용 점검: 공지 채널의 최근 글(공개 공지)과 봇 권한만 출력
-import json, bot
-api=bot.api
-lay=bot.load_guild_layout()
-me=api("GET","/users/@me")["id"]
+# 번역 경로 시험 (디스코드에는 아무것도 안 올림)
+import json, os, time, requests
+T="Hi Maplers,\nWe will be performing an **Unscheduled Quanah World Maintenance** on [[0]]. Servers outside of Quanah World will **not** be affected.\nYou can find the details **[HERE]([[1]])**."
+S="Translate MapleStory (GMS) announcements from English to natural Korean as a Korean MapleStory notice would read. Keep [[0]] style placeholders, markdown and line breaks exactly. Output only the translation."
 out={}
-for f in bot.FEEDS:
-    ids=bot.resolve_feed(f,lay); out[f["key"]]={"ids":bool(ids),"role":bool(ids and ids.get("role"))}
-    if not ids: continue
-    for k in ("src","dst"):
-        ms=api("GET",f"/channels/{ids[k]}/messages",params={"limit":60})
-        out[f["key"]][k]=[{"id":m["id"],"t":m["timestamp"][:19],"ed":m.get("edited_timestamp"),"type":m["type"],"flags":m.get("flags"),"me":m["author"]["id"]==me,"content":m.get("content") if (k=="src" or m["author"]["id"]==me) else "(other)","embeds":[{x:e.get(x) for x in ("title","description","url","type","fields","footer") if e.get(x)} for e in m.get("embeds",[])] if (k=="src" or m["author"]["id"]==me) else [],"img":len(bot.message_images(m)),"snap":len(m.get("message_snapshots") or []),"comp":len(m.get("components") or [])} for m in ms]
-ch=bot.STICKY_CHANNEL
+tok=os.environ["GITHUB_TOKEN"]
 try:
-    ms=api("GET",f"/channels/{ch}/messages",params={"limit":30})
-    out["sticky"]=[{"t":m["timestamp"][:19],"me":m["author"]["id"]==me,"bot":bool(m["author"].get("bot")),"start":m["content"][:25] if (m["author"].get("bot") or m["content"].startswith("!!")) else "(user)"} for m in ms]
-except Exception as e: out["sticky"]=str(e)
+    r=requests.get("https://models.github.ai/catalog/models",headers={"Authorization":"Bearer "+tok},timeout=30); out["catalog"]=[r.status_code,[m.get("id") for m in r.json()] if r.ok else r.text[:300]]
+except Exception as e: out["catalog"]=repr(e)
+for m in ["openai/gpt-4.1","openai/gpt-4o","openai/gpt-4.1-mini","openai/gpt-4o-mini"]:
+    try:
+        t=time.time(); r=requests.post("https://models.github.ai/inference/chat/completions",headers={"Authorization":"Bearer "+tok},json={"model":m,"temperature":0.2,"messages":[{"role":"system","content":S},{"role":"user","content":T}]},timeout=90)
+        out[m]=[r.status_code,round(time.time()-t,1),r.json()["choices"][0]["message"]["content"] if r.ok else r.text[:300]]
+    except Exception as e: out[m]=repr(e)
+for i in range(3):
+    r=requests.get("https://translate.googleapis.com/translate_a/single",params={"client":"gtx","sl":"en","tl":"ko","dt":"t","q":T},timeout=30)
+    out["google%d"%i]=[r.status_code,r.text[:500] if r.ok else ""]; time.sleep(5)
+r=requests.get("https://api.mymemory.translated.net/get",params={"q":"We will be performing an Unscheduled Quanah World Maintenance on [[0]].","langpair":"en|ko"},timeout=30); out["mymemory"]=[r.status_code,r.text[:400]]
 json.dump(out,open("diag.json","w"),ensure_ascii=False,indent=1)
