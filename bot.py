@@ -21,9 +21,11 @@
 
 import html
 import os
+import queue
 import re
 import signal
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -32,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import llm
 from terms import NAMES, TERMS
 
 API = "https://discord.com/api/v10"
@@ -390,6 +393,27 @@ def _maple_terms(text):
     return _TERMS_RE.sub(lambda m: _TERMS[re.sub(r"\s+", " ", m.group(0)).lower()], text)
 
 
+def _term_hits(text):
+    """이 글에 나온 용어만 {영어: 한국어}"""
+    one = lambda m: re.sub(r"\s+", " ", m.group(0))
+    hits = {one(m): NAMES[one(m)] for m in _NAMES_RE.finditer(text)}
+    hits.update({one(m): _TERMS[one(m).lower()] for m in _TERMS_RE.finditer(text)})
+    return hits
+
+
+def _translate_llm(chunk):
+    """오픈소스 모델 번역. 시간·링크 자리나 숫자가 하나라도 빠지면 버림."""
+    ko = llm.translate(chunk, _term_hits(chunk))
+    if sorted(_TOKEN.findall(ko)) != sorted(_TOKEN.findall(chunk)):
+        raise TranslateError("모델: 시간·링크 자리가 깨짐")
+    nums = lambda t: set(re.findall(r"\d+", _TOKEN.sub("", t).replace(",", "")))
+    if nums(chunk) - nums(ko):
+        raise TranslateError(f"모델: 숫자 빠짐 {nums(chunk) - nums(ko)}")
+    if not re.search(r"[가-힣]", ko) or len(ko) > 3 * len(chunk) + 200:
+        raise TranslateError("모델: 이상한 결과")
+    return ko
+
+
 # 번역 후 메이플에서 쓰는 말로 바꿈: (번역기가 쓰는 말, 바꿀 말, 원문에 있어야 하는 영어)
 _AFTER = [
     (r"유지\s?보수|유지\s?관리|정비", "점검", r"maintenance"),
@@ -584,13 +608,13 @@ def time_header(times):
     return f"🕐 **한국시간 기준: {' / '.join(times)}**\n\n" if times else ""
 
 
-def translate_ko(text, now=None):
+def translate_ko(text, now=None, engine=None):
     """번역문 + 한국시간 요약 줄. 시간 표기는 모두 한국시간으로 바꿔서 넣음."""
     source, saved, times = _prepare(text, now)
     if re.search(r"[A-Za-z]{2}", _TOKEN.sub("", source)):
         body = []
         for chunk in _chunks(source, 1500):
-            body.append(_polish(_translate_chunk(chunk), chunk))
+            body.append(_polish((engine or _translate_chunk)(chunk), chunk))
             time.sleep(0.3)
         body = "\n".join(body)
     else:
@@ -715,6 +739,9 @@ def relay(msg, feed, ids, on_first=None, prev_id=None):
         send_embeds(ids["dst"], "📄 원본 (공식 디스코드 그대로)", original, ORIGINAL_COLOR, url=jump)
     except Exception as e:  # 번역본은 이미 올라갔으니 다시 알림 보내지 않음
         print(f"[{feed['key']}] 원본 붙이기 실패: {e}")
+    if llm.MODEL and len(original) < 3000:  # 1분쯤 뒤 더 자연스러운 번역으로 교체 (알림 없음)
+        _refine.put((posted, msg["id"], feed, ids, msg))
+        _start_refiner()
     try:
         rewrite(posted, msg["id"], feed, ids, src=msg)
     except Exception as e:
@@ -761,10 +788,10 @@ def retry_pending(feed, ids):
     _pending_next[key] = time.time() + min(900, 60 * 2 ** (_pending_fails[key] - 1)) if left else 0
 
 
-def rewrite(posted, source_id, feed, ids, src=None):
+def rewrite(posted, source_id, feed, ids, src=None, engine=None):
     """이미 올린 번역 글(posted)을 다시 번역해서 수정."""
     src = src or api("GET", f"/channels/{ids['src']}/messages/{source_id}")
-    body = _chunks(translate_ko(message_text(src), _sent_at(source_id)), EMBED_TEXT_LIMIT)
+    body = _chunks(translate_ko(message_text(src), _sent_at(source_id), engine), EMBED_TEXT_LIMIT)
     embed = {"title": feed["title"], "description": body[0], "color": TRANSLATED_COLOR,
              "url": f"https://discord.com/channels/{ids['guild']}/{ids['src']}/{source_id}"}
     images = message_images(src)
@@ -772,8 +799,34 @@ def rewrite(posted, source_id, feed, ids, src=None):
         embed["image"] = {"url": images[0]}
     api("PATCH", f"/channels/{ids['dst']}/messages/{posted['id']}",
         json={"embeds": [embed], "allowed_mentions": {"parse": []}})
-    for more in body[1:]:  # 아주 긴 공지는 이어서 올림
+    for more in body[1:] if engine is None else []:  # 아주 긴 공지는 이어서 올림
         send_embeds(ids["dst"], "🍁 (이어서)", more, TRANSLATED_COLOR)
+
+
+_refine, _refiner = queue.Queue(), {"on": False}
+
+
+def _start_refiner():
+    if not _refiner["on"]:
+        _refiner["on"] = True
+        threading.Thread(target=_refine_loop, daemon=True).start()
+
+
+def _refine_loop():
+    """느린 모델 번역은 따로 돌려서 새 공지 확인이 멈추지 않게 함."""
+    while True:
+        posted, source_id, feed, ids, src = _refine.get()
+        for _ in range(120):  # 모델 준비를 최대 20분 기다림
+            if llm.ready():
+                break
+            time.sleep(10)
+        for attempt in range(2):
+            try:
+                rewrite(posted, source_id, feed, ids, src=src, engine=_translate_llm)
+                print(f"[{feed['key']}] 모델 번역으로 교체: {source_id}")
+                break
+            except Exception as e:  # 실패하면 먼저 올린 번역을 그대로 둠
+                print(f"[{feed['key']}] 모델 번역 실패: {e}")
 
 
 _CHECKED_DST = set()
