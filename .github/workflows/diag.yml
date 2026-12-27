@@ -12,10 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ["gemma4:12b", "gemma4:e4b", "translategemma:12b", "qwen3:8b"]
+        model: ["gemma4:12b", "gemma4:e4b", "qwen3:8b"]
     steps:
       - uses: actions/checkout@v5
-      - run: pip install -q requests; curl -fsSL https://ollama.com/install.sh | sh; sleep 3
+      - run: pip install -q requests; curl -fsSL https://ollama.com/install.sh | sh; for i in $(seq 60); do curl -sf localhost:11434/api/version && break; sleep 1; done
       - run: ollama pull ${{ matrix.model }}; ollama list; free -g
       - env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}

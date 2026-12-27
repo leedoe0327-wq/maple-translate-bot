@@ -19,3 +19,4 @@ for mid,t in T:
     except Exception as e: r,ok="ERR "+repr(e)[:200],False
     out.append([mid,round(time.time()-s),ok,r])
 json.dump(out,open("out.json","w"),ensure_ascii=False,indent=1)
+# 2차
