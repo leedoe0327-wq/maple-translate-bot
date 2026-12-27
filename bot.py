@@ -380,6 +380,8 @@ _AFTER = [
     (r"Lith Harbou?r|리스 ?하버|리스 ?항구|리스 ?항", "리스항구", r"lith harbor"),
     (r"캐시 ?샵|현금 ?상점|캐쉬 ?샵|캐시 ?상점", "캐시샵", r"cash shop"),
     (r"클래식 ?월드", "클래식 월드", r"classic ?world"),
+    (r"Henesys|헤네시스", "헤네시스", r"henesys"),
+    (r"거기서 (?:만나요|뵙겠습니다|봐요)", "이벤트에서 만나요", r"see you there"),
 ]
 _PARTICLE = {"를": "을", "는": "은", "가": "이", "와": "과", "로": "으로"}
 
@@ -395,13 +397,13 @@ def _polish(ko, en):
             continue
 
         def fix(m, new=new):
-            josa = m.group(1) or ""
+            mark, josa = m.group(1) or "", m.group(2) or ""
             if _has_final(new):
                 josa = _PARTICLE.get(josa, josa)
             else:
                 josa = {v: k for k, v in _PARTICLE.items()}.get(josa, josa)
-            return new + josa
-        ko = re.sub(rf"(?:{pat})(으로|를|을|는|은|가|이|와|과|로)?(?=[^가-힣]|$)", fix, ko)
+            return new + mark + josa
+        ko = re.sub(rf"(?:{pat})(\*\*)?(으로|를|을|는|은|가|이|와|과|로)?(?=[^가-힣]|$)", fix, ko)
         ko = re.sub(pat, new, ko)
     return ko
 
@@ -568,6 +570,10 @@ def translate_ko(text, now=None):
         body = "\n".join(body)
     else:
         body = source
+    for i, value in enumerate(saved):  # '(한국시간) 에서' → '(한국시간)에'
+        if value.endswith("(한국시간)**"):
+            body = re.sub(rf"(\[\s?\[\s?{i}\s?\]\s?\]) ?(\*\*)? ?(?:에서|에)(?=[^가-힣]|$)",
+                          lambda m: m.group(1) + (m.group(2) or "") + "에", body)
     lines = []
     for line in body.split("\n"):
         line = _tidy_bold(line)
