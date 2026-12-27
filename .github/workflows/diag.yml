@@ -5,17 +5,24 @@ on:
     paths: [diag.py]
 permissions:
   contents: write
-  models: read
 jobs:
   d:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ["gemma4:12b", "gemma4:e4b", "translategemma:12b", "qwen3:8b"]
     steps:
-      - uses: actions/checkout@v4
-      - run: pip install -q requests
+      - uses: actions/checkout@v5
+      - run: pip install -q requests; curl -fsSL https://ollama.com/install.sh | sh; sleep 3
+      - run: ollama pull ${{ matrix.model }}; ollama list; free -g
       - env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          LLM_MODEL: ${{ matrix.model }}
         run: python diag.py
-      - run: |
-          git config user.name maple-bot
-          git config user.email maple-bot@users.noreply.github.com
-          git add diag.json && git commit -qm diag && git push -q
+      - if: always()
+        run: |
+          F=res_$(echo '${{ matrix.model }}' | tr ':' '_').json; [ -f out.json ] || echo '"FAILED"' > out.json; cp out.json /tmp/$F
+          git config user.name maple-bot; git config user.email maple-bot@users.noreply.github.com
+          for i in 1 2 3 4 5 6; do git fetch -q origin diag; git reset -q --hard origin/diag; cp /tmp/$F .; git add $F; git commit -qm $F; git push -q origin HEAD:diag && break; sleep $((RANDOM%6+2)); done
