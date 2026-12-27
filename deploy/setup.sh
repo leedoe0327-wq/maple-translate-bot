@@ -28,7 +28,7 @@ if [ ! -f .env ]; then
 # 디스코드 봇 토큰 (= 뒤에 붙여넣기, 따옴표 없이)
 DISCORD_TOKEN=
 DAEMON=1
-POLL_SECONDS=20
+POLL_SECONDS=3
 # 노래신청 사용법을 맨 아래에 유지할 채널 ID (끄려면 off)
 STICKY_CHANNEL=1583096256631152712
 ENV

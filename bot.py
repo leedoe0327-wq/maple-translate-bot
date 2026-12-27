@@ -1,7 +1,7 @@
 """
 메이플 공식 공지 번역 봇 (ALL 게임 정보 공유방)
 
-하는 일 (Oracle VM 상시 데몬 또는 GitHub Actions에서 20초마다 확인)
+하는 일 (Oracle VM 상시 데몬 또는 GitHub Actions에서 3초마다 확인)
   1) 「…-원본」 채널(공식 서버를 팔로우해서 글이 들어오는 곳)에 새 글이 있는지 확인
   2) 새 글을 한국어로 번역 (무료 구글 번역)
   3) 「…-번역」 채널에 알림 + 번역문 + 원본을 올림
@@ -15,7 +15,7 @@
   TEST_MODE      "yes" 이면 각 원본 채널의 가장 최근 글 1개를 테스트로 번역해서 올림
   LOOP_MINUTES   0보다 크면 그 시간(분) 동안 켜진 채로 확인 (GitHub Actions용)
   DAEMON         "1" 이면 끝없이 켜진 채로 확인 (Oracle VM systemd용, SIGTERM/SIGINT로 안전 종료)
-  POLL_SECONDS   확인 간격(초), 기본 20
+  POLL_SECONDS   확인 간격(초), 기본 3
   STICKY_CHANNEL 노래신청 사용법을 맨 아래에 유지할 채널 ID ("" 또는 off 면 끔)
 """
 
@@ -31,6 +31,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
+
+from terms import NAMES, TERMS
 
 API = "https://discord.com/api/v10"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -370,6 +372,24 @@ _BEFORE = [
     (re.compile(r"\*\*(not|will not|all|no)\*\*", re.I), r"\1"),
     (re.compile(r"\bLith Harbou?r\b", re.I), "Lith Harbor"),
 ]
+def _term_re(words, flags=0):
+    return re.compile(r"(?<![\w가-힣])(?:" + "|".join(re.escape(w).replace(r"\ ", r"\s+")
+                      for w in sorted(words, key=len, reverse=True)) + r")(?![A-Za-z0-9_])", flags)
+
+
+_TERMS = {k.lower(): v for k, v in TERMS.items()}
+_TERMS_RE, _NAMES_RE = _term_re(_TERMS, re.I), _term_re(NAMES)
+
+
+def _maple_terms(text):
+    """영어 원문 속 메이플 용어를 미리 한국 메이플 용어로 바꿔 둠 (번역기가 직역하지 못하게)."""
+    text = re.sub(r"\bunscheduled (.{1,30}?) maintenance\b", r"\1 긴급 점검", text, flags=re.I)
+    text = re.sub(r"\bscheduled (.{1,30}?) maintenance\b", r"\1 정기 점검", text, flags=re.I)
+    text = re.sub(r"\bClassicWorld\b", "Classic World", text)
+    text = _NAMES_RE.sub(lambda m: NAMES[re.sub(r"\s+", " ", m.group(0))], text)
+    return _TERMS_RE.sub(lambda m: _TERMS[re.sub(r"\s+", " ", m.group(0)).lower()], text)
+
+
 # 번역 후 메이플에서 쓰는 말로 바꿈: (번역기가 쓰는 말, 바꿀 말, 원문에 있어야 하는 영어)
 _AFTER = [
     (r"유지\s?보수|유지\s?관리|정비", "점검", r"maintenance"),
@@ -381,6 +401,11 @@ _AFTER = [
     (r"캐시 ?샵|현금 ?상점|캐쉬 ?샵|캐시 ?상점", "캐시샵", r"cash shop"),
     (r"클래식 ?월드", "클래식 월드", r"classic ?world"),
     (r"Henesys|헤네시스", "헤네시스", r"henesys"),
+    (r"금지된 계정", "정지된 계정", r"banned"),
+    (r"금지된 수", "정지된 수", r"banned"),
+    (r"총 금지 수", "총 정지 수", r"banned"),
+    (r"즐거운 휴일(?: 보내세요)?", "즐거운 연말 보내세요,", r"happy holidays"),
+    (r"인내심에", "기다려 주신 점", r"patience"),
     (r"거기서 (?:만나요|뵙겠습니다|봐요)", "이벤트에서 만나요", r"see you there"),
 ]
 _PARTICLE = {"를": "을", "는": "은", "가": "이", "와": "과", "로": "으로"}
@@ -451,7 +476,7 @@ def _chunks(text, size):
 def _google(text):
     r = requests.get(
         "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": text}, timeout=20)
+        params={"client": "gtx", "sl": "en", "tl": "ko", "dt": "t", "q": text}, timeout=20)
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}")
     return "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
@@ -497,7 +522,7 @@ def _translate_chunk(chunk):
     """구글 → 막히면 예비 번역. 자리표시([[0]])가 빠지거나 겹친 결과는 버림."""
     want = sorted(_TOKEN.findall(chunk))
     why = []
-    for name, fn, tries in (("구글", _google, 2), ("예비", _mymemory, 2)):
+    for name, fn, tries in (("예비", lambda t: _mymemory(_maple_terms(t)), 2), ("구글", _google, 2)):
         if name == "구글" and time.time() < _google_rest["until"]:
             continue
         for i in range(tries):
@@ -621,6 +646,7 @@ def resolve_feed(feed, layout):
 def send_embeds(channel_id, title, text, color, ping=None, images=None, url=None, on_first=None):
     chunks = _chunks(text, EMBED_TEXT_LIMIT) or [" "]
     images = images or []
+    first = None
     for i, chunk in enumerate(chunks):
         embed = {"description": chunk, "color": color}
         if i == 0:
@@ -632,12 +658,14 @@ def send_embeds(channel_id, title, text, color, ping=None, images=None, url=None
         payload = {"embeds": [embed], "allowed_mentions": {"parse": []}}
         if ping and i == 0:
             payload["content"], payload["allowed_mentions"] = ping
-        api("POST", f"/channels/{channel_id}/messages", json=payload)
+        sent = api("POST", f"/channels/{channel_id}/messages", json=payload)
+        first = first or sent
         if i == 0 and on_first:
             on_first()
     for extra in images[1:4]:
         api("POST", f"/channels/{channel_id}/messages",
             json={"content": extra, "allowed_mentions": {"parse": []}})
+    return first
 
 
 def ping_for(feed, ids):
@@ -680,18 +708,18 @@ def relay(msg, feed, ids, on_first=None, prev_id=None):
                     ping=None if follow else ping_for(feed, ids), images=images, url=jump, on_first=on_first)
         return
 
-    try:
-        translated = translate_ko(original, now)
-    except Exception as e:
-        print(f"[{feed['key']}] 번역 실패, 나중에 다시 시도: {e}")
-        translated = pending_text(original, now)
-        _pending[feed["key"]] = True
-    send_embeds(ids["dst"], feed["title"], translated, TRANSLATED_COLOR,
-                ping=ping_for(feed, ids), images=images, url=jump, on_first=on_first)
+    # 알림부터 바로 울리고(한국시간 포함), 번역은 몇 초 뒤 같은 글에 채움
+    posted = send_embeds(ids["dst"], feed["title"], pending_text(original, now), TRANSLATED_COLOR,
+                         ping=ping_for(feed, ids), images=images, url=jump, on_first=on_first)
     try:
         send_embeds(ids["dst"], "📄 원본 (공식 디스코드 그대로)", original, ORIGINAL_COLOR, url=jump)
     except Exception as e:  # 번역본은 이미 올라갔으니 다시 알림 보내지 않음
         print(f"[{feed['key']}] 원본 붙이기 실패: {e}")
+    try:
+        rewrite(posted, msg["id"], feed, ids, src=msg)
+    except Exception as e:
+        print(f"[{feed['key']}] 번역 실패, 나중에 다시 시도: {e}")
+        _pending[feed["key"]] = True
 
 
 # 번역을 못 채운 글이 있는지 (켜질 때는 한 번 확인)
@@ -733,9 +761,9 @@ def retry_pending(feed, ids):
     _pending_next[key] = time.time() + min(900, 60 * 2 ** (_pending_fails[key] - 1)) if left else 0
 
 
-def rewrite(posted, source_id, feed, ids):
+def rewrite(posted, source_id, feed, ids, src=None):
     """이미 올린 번역 글(posted)을 다시 번역해서 수정."""
-    src = api("GET", f"/channels/{ids['src']}/messages/{source_id}")
+    src = src or api("GET", f"/channels/{ids['src']}/messages/{source_id}")
     body = _chunks(translate_ko(message_text(src), _sent_at(source_id)), EMBED_TEXT_LIMIT)
     embed = {"title": feed["title"], "description": body[0], "color": TRANSLATED_COLOR,
              "url": f"https://discord.com/channels/{ids['guild']}/{ids['src']}/{source_id}"}
@@ -744,6 +772,8 @@ def rewrite(posted, source_id, feed, ids):
         embed["image"] = {"url": images[0]}
     api("PATCH", f"/channels/{ids['dst']}/messages/{posted['id']}",
         json={"embeds": [embed], "allowed_mentions": {"parse": []}})
+    for more in body[1:]:  # 아주 긴 공지는 이어서 올림
+        send_embeds(ids["dst"], "🍁 (이어서)", more, TRANSLATED_COLOR)
 
 
 _CHECKED_DST = set()
@@ -1000,7 +1030,7 @@ def run_loop(poll, deadline=None):
         if STICKY_CHANNEL and not _stop["flag"] and time.time() >= sticky_next:
             try:
                 keep_sticky()
-                sticky_fails = 0
+                sticky_fails, sticky_next = 0, time.time() + 15
             except Exception as e:
                 sticky_fails += 1
                 wait = _backoff(sticky_fails, 5)
@@ -1021,7 +1051,7 @@ def main():
         loop_minutes = float(os.environ.get("LOOP_MINUTES", "0") or 0)
     except ValueError:
         loop_minutes = 0
-    poll = int(os.environ.get("POLL_SECONDS", "20") or 20)
+    poll = int(os.environ.get("POLL_SECONDS", "3") or 3)
 
     if test_mode or (loop_minutes <= 0 and not daemon):  # 한 번만 확인
         problems = run_once(load_guild_layout(), test_mode, True)
