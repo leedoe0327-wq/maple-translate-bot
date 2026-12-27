@@ -9,6 +9,7 @@ for f in bot.FEEDS:
     for m in bot.api("GET",f"/channels/{ids['dst']}/messages",params={"limit":100}):
         e=(m.get("embeds") or [{}])[0]; hit=pat.search(e.get("url") or "")
         if e.get("title")!=f["title"] or not hit: continue
+        if not re.search(r"(?<!\()<?https?://|예기치|예정된|인내심", e.get("description") or ""): continue
         s=time.time()
         try:
             src=bot.api("GET",f"/channels/{ids['src']}/messages/{hit.group(1)}")
