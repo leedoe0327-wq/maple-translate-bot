@@ -6,7 +6,7 @@ on:
     - cron: "*/30 * * * *"
   push:  # 코드를 고치면 바로 새 코드로 다시 켜짐
     branches: [main]
-    paths: [bot.py, terms.py, llm.py, requirements.txt, .github/workflows/maple-translate.yml]
+    paths: [bot.py, terms.py, llm.py, deploy/llm_setup.sh, requirements.txt, .github/workflows/maple-translate.yml]
   workflow_dispatch:
     inputs:
       test:
@@ -39,7 +39,7 @@ jobs:
       - name: 오픈소스 번역 모델 켜기 (뒤에서 준비, 공지 확인은 기다리지 않고 바로 시작)
         continue-on-error: true
         run: |
-          nohup bash -c 'curl -fsSL https://ollama.com/install.sh | sh; for i in $(seq 90); do curl -sf localhost:11434/api/version && break; sleep 1; done; for i in 1 2 3; do ollama pull -q "$LLM_MODEL" && break; sleep 10; done' > /tmp/ollama_setup.log 2>&1 &
+          nohup bash deploy/llm_setup.sh > /tmp/ollama_setup.log 2>&1 < /dev/null &
         env:
           LLM_MODEL: translategemma:12b
 
